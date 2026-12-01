@@ -3,10 +3,10 @@ package com.bili.translator.model;
 public class TaskStatus {
 
     private String taskId;
-    private volatile String stage;
-    private volatile double progress = 0.0;
-    private volatile String message = "";
-    private volatile TaskResult result;
+    private TaskStage stage;
+    private double progress;
+    private String message = "";
+    private TaskResult result;
     private ProcessRequest request;
     private long createdAt;
 
@@ -18,11 +18,11 @@ public class TaskStatus {
         this.taskId = taskId;
     }
 
-    public String getStage() {
+    public TaskStage getStage() {
         return stage;
     }
 
-    public void setStage(String stage) {
+    public void setStage(TaskStage stage) {
         this.stage = stage;
     }
 

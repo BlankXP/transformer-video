@@ -53,7 +53,7 @@ class PipelineProcessorLifecycleTest {
         String id = processor.submit(request("BV1xx411c7mD", false)).taskId();
         preparationFails.set(true);
         queued.remove().run();
-        assertThat(processor.getTaskStatus(id).getStage()).isEqualTo("failed");
+        assertThat(processor.progress(id).stage().wireName()).isEqualTo("failed");
 
         preparationFails.set(false);
         assertThat(processor.retry(id)).isTrue();
@@ -62,7 +62,7 @@ class PipelineProcessorLifecycleTest {
         assertThat(queued).hasSize(1);
 
         queued.remove().run();
-        assertThat(processor.getTaskStatus(id).getStage()).isEqualTo("completed");
+        assertThat(processor.progress(id).stage().wireName()).isEqualTo("completed");
         assertThat(processor.deleteTask(id)).isTrue();
         assertThat(processor.retry(id)).isFalse();
     }
@@ -76,12 +76,12 @@ class PipelineProcessorLifecycleTest {
         assertThatThrownBy(() -> processor.submit(request)).isInstanceOf(PipelineProcessor.TaskRejectedException.class);
         var existing = processor.submit(request);
         assertThat(existing.alreadyExists()).isTrue();
-        assertThat(processor.getTaskStatus(existing.taskId()).getStage()).isEqualTo("failed");
+        assertThat(processor.progress(existing.taskId()).stage().wireName()).isEqualTo("failed");
 
         reject.set(false);
         assertThat(processor.retry(existing.taskId())).isTrue();
         queued.remove().run();
-        assertThat(processor.getTaskStatus(existing.taskId()).getStage()).isEqualTo("completed");
+        assertThat(processor.progress(existing.taskId()).stage().wireName()).isEqualTo("completed");
     }
 
     @Test
@@ -94,13 +94,12 @@ class PipelineProcessorLifecycleTest {
         Files.writeString(root.resolve(id).resolve("task_meta.json"), "{");
 
         PipelineProcessor restarted = processor();
-        restarted.init();
-        assertThat(restarted.getTaskStatus(id).getStage()).isEqualTo("failed");
+        assertThat(restarted.progress(id).stage().wireName()).isEqualTo("failed");
         assertThat(restarted.submit(request)).isEqualTo(new PipelineProcessor.CreateResult(id, true));
         preparationFails.set(false);
         assertThat(restarted.retry(id)).isTrue();
         queued.remove().run();
-        assertThat(restarted.getTaskStatus(id).getStage()).isEqualTo("completed");
+        assertThat(restarted.progress(id).stage().wireName()).isEqualTo("completed");
     }
 
     @Test
@@ -108,15 +107,14 @@ class PipelineProcessorLifecycleTest {
         PipelineProcessor processor = processor();
         String id = processor.submit(request("BV1xx411c7mD", false)).taskId();
         queued.remove().run();
-        assertThat(processor.getTaskStatus(id).getStage()).isEqualTo("completed");
+        assertThat(processor.progress(id).stage().wireName()).isEqualTo("completed");
         Files.delete(root.resolve(id).resolve("video.mp4"));
 
         PipelineProcessor restarted = processor();
-        restarted.init();
-        assertThat(restarted.getTaskStatus(id).getStage()).isEqualTo("failed");
+        assertThat(restarted.progress(id).stage().wireName()).isEqualTo("failed");
         assertThat(restarted.retry(id)).isTrue();
         queued.remove().run();
-        assertThat(restarted.getTaskStatus(id).getStage()).isEqualTo("completed");
+        assertThat(restarted.progress(id).stage().wireName()).isEqualTo("completed");
         assertThat(downloads.get()).isEqualTo(2);
     }
 
@@ -126,12 +124,11 @@ class PipelineProcessorLifecycleTest {
         extractionFails.set(true);
         String id = processor.submit(request("BV1xx411c7mD", true)).taskId();
         queued.remove().run();
-        assertThat(processor.getTaskStatus(id).getStage()).isEqualTo("failed");
+        assertThat(processor.progress(id).stage().wireName()).isEqualTo("failed");
         assertThat(downloads.get()).isEqualTo(1);
         Files.delete(root.resolve(id).resolve("video.mp4"));
 
         PipelineProcessor restarted = processor();
-        restarted.init();
         assertThat(restarted.retry(id)).isTrue();
         queued.remove().run();
 
@@ -165,8 +162,11 @@ class PipelineProcessorLifecycleTest {
                 if (extractionFails.get()) throw new IllegalStateException("test audio failure");
             }
         };
-        return new PipelineProcessor(properties, files, downloader, extractor, null, null, null, null,
-                new ProgressWebSocketHandler(null), executor);
+        TaskStore store = new TaskStore(properties, files);
+        store.load();
+        var media = new MediaPipeline(store, files, downloader, extractor, null, null, null, null,
+                new ProgressWebSocketHandler(store));
+        return new PipelineProcessor(properties, files, store, media, null, executor);
     }
 
     private ProcessRequest request(String url, boolean translate) {

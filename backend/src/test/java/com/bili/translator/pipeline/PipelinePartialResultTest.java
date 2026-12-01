@@ -4,6 +4,8 @@ import com.bili.translator.config.AppProperties;
 import com.bili.translator.model.ProcessRequest;
 import com.bili.translator.model.SubtitleEntry;
 import com.bili.translator.model.TaskIssue;
+import com.bili.translator.model.TaskStage;
+import com.bili.translator.model.TaskArtifact;
 import com.bili.translator.service.*;
 import com.bili.translator.websocket.ProgressWebSocketHandler;
 import org.junit.jupiter.api.Test;
@@ -20,6 +22,7 @@ import static org.assertj.core.api.Assertions.*;
 class PipelinePartialResultTest {
     @TempDir Path root;
     private final AtomicInteger recognizes = new AtomicInteger();
+    private final AtomicInteger durationProbes = new AtomicInteger();
     private final AtomicInteger translates = new AtomicInteger();
     private final AtomicInteger burns = new AtomicInteger();
     private boolean burnFails;
@@ -31,15 +34,16 @@ class PipelinePartialResultTest {
         burnFails = true;
         PipelineProcessor pipeline = pipeline();
         String id = start(pipeline);
-        assertThat(pipeline.getTaskStatus(id).getStage()).isEqualTo("partial");
-        assertThat(pipeline.getTaskResult(id).getIssues()).extracting(TaskIssue::code).containsExactly("burn_failed");
-        assertThat(Path.of(pipeline.getTaskResult(id).getSrtPath())).exists();
-        assertThat(pipeline.getTaskResult(id).getBurnedVideoPath()).isNull();
+        assertThat(pipeline.progress(id).stage().wireName()).isEqualTo("partial");
+        assertThat(pipeline.detail(id).issues()).extracting(TaskIssue::code).containsExactly("burn_failed");
+        assertThat(pipeline.artifact(id, TaskArtifact.SRT)).exists();
+        assertThat(pipeline.artifact(id, TaskArtifact.BURNED)).isNull();
 
         burnFails = false;
         assertThat(pipeline.retry(id)).isTrue();
-        assertThat(pipeline.getTaskStatus(id).getStage()).isEqualTo("completed");
+        assertThat(pipeline.progress(id).stage().wireName()).isEqualTo("completed");
         assertThat(recognizes).hasValue(1);
+        assertThat(durationProbes).hasValue(1);
         assertThat(translates).hasValue(1);
         assertThat(burns).hasValue(2);
     }
@@ -49,7 +53,7 @@ class PipelinePartialResultTest {
         silent = true;
         PipelineProcessor pipeline = pipeline();
         String silentId = start(pipeline);
-        assertThat(pipeline.getTaskStatus(silentId).getStage()).isEqualTo("no_speech");
+        assertThat(pipeline.progress(silentId).stage().wireName()).isEqualTo("no_speech");
         assertThat(translates).hasValue(0);
         assertThat(burns).hasValue(0);
 
@@ -59,9 +63,9 @@ class PipelinePartialResultTest {
         second.setUrl("BV1xx411c7mD");
         second.setTargetLanguage("zh");
         String partial = pipeline.submit(second).taskId();
-        assertThat(pipeline.getTaskStatus(partial).getStage()).isEqualTo("partial");
-        assertThat(pipeline.getTaskResult(partial).getIssues()).extracting(TaskIssue::startSeconds).containsExactly(10.0);
-        assertThat(pipeline.getTaskResult(partial).getSrtPath()).isNotBlank();
+        assertThat(pipeline.progress(partial).stage().wireName()).isEqualTo("partial");
+        assertThat(pipeline.detail(partial).issues()).extracting(TaskIssue::startSeconds).containsExactly(10.0);
+        assertThat(pipeline.artifact(partial, TaskArtifact.SRT)).exists();
         assertThat(burns).hasValue(0);
     }
 
@@ -69,23 +73,23 @@ class PipelinePartialResultTest {
     void validRevisionPublishesNewSrtAndInvalidatesBurnWhileStaleEditConflicts() throws Exception {
         var pipeline = pipeline();
         String id = start(pipeline);
-        var original = pipeline.getTaskResult(id);
-        long revision = original.getSubtitleRevision();
-        Path oldBurn = Path.of(original.getBurnedVideoPath());
+        var original = pipeline.detail(id);
+        long revision = original.subtitleRevision();
+        Path oldBurn = pipeline.artifact(id, TaskArtifact.BURNED);
 
         assertThatThrownBy(() -> pipeline.updateSubtitles(id, revision, List.of(cue("bad", "00:00:03,000"))))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(oldBurn).exists();
         assertThat(pipeline.updateSubtitles(id, revision, List.of(cue("00:00:01,000", "00:00:03,000")))).isTrue();
-        var updated = pipeline.getTaskResult(id);
-        assertThat(updated.getSubtitleRevision()).isEqualTo(revision + 1);
-        assertThat(updated.getBurnedVideoPath()).isNull();
+        var updated = pipeline.detail(id);
+        assertThat(updated.subtitleRevision()).isEqualTo(revision + 1);
+        assertThat(pipeline.artifact(id, TaskArtifact.BURNED)).isNull();
         assertThat(oldBurn).doesNotExist();
-        assertThatThrownBy(() -> pipeline.updateSubtitles(id, revision, updated.getSubtitles()))
+        assertThatThrownBy(() -> pipeline.updateSubtitles(id, revision, updated.subtitles()))
                 .isInstanceOf(IllegalStateException.class);
 
         assertThat(pipeline.retry(id)).isTrue();
-        assertThat(pipeline.getTaskResult(id).getBurnedVideoPath()).contains("v" + (revision + 1));
+        assertThat(pipeline.artifact(id, TaskArtifact.BURNED).toString()).contains("v" + (revision + 1));
         assertThat(translates).hasValue(1);
     }
 
@@ -99,10 +103,9 @@ class PipelinePartialResultTest {
         ((com.fasterxml.jackson.databind.node.ObjectNode) snapshot.path("result")).putNull("burned_video_path");
         mapper.writeValue(metadata.toFile(), snapshot);
         var restarted = pipeline();
-        restarted.init();
-        assertThat(restarted.getTaskStatus(id).getStage()).isEqualTo("partial");
+        assertThat(restarted.progress(id).stage().wireName()).isEqualTo("partial");
         assertThat(restarted.retry(id)).isTrue();
-        assertThat(restarted.getTaskStatus(id).getStage()).isEqualTo("completed");
+        assertThat(restarted.progress(id).stage().wireName()).isEqualTo("completed");
         assertThat(recognizes).hasValue(1);
         assertThat(translates).hasValue(1);
     }
@@ -112,10 +115,9 @@ class PipelinePartialResultTest {
         var pipeline = pipeline();
         String id = start(pipeline);
         Path extraDirectory = Files.createDirectory(root.resolve(id).resolve("manual"));
-        assertThatThrownBy(() -> pipeline.deleteTask(id)).isInstanceOf(PipelineProcessor.TaskStorageException.class);
+        assertThatThrownBy(() -> pipeline.deleteTask(id)).isInstanceOf(TaskStorageException.class);
         var restarted = pipeline();
-        restarted.init();
-        assertThat(restarted.getTaskStatus(id)).isNull();
+        assertThat(restarted.progress(id)).isNull();
         assertThat(extraDirectory).exists();
         Files.delete(extraDirectory);
         restarted.cleanupExpiredTasks();
@@ -152,10 +154,14 @@ class PipelinePartialResultTest {
             @Override public void extract(Path video, Path output) throws Exception {
                 Files.writeString(output, "fixture");
             }
-            @Override public double getDuration(Path wav) { return 30; }
+            @Override public double getDuration(Path wav) {
+                durationProbes.incrementAndGet();
+                return 30;
+            }
         };
         var asr = new SpeechRecognitionService(props) {
-            @Override public RecognitionReport recognize(Path audio, BiConsumer<Float, String> progress) {
+            @Override public RecognitionReport recognize(Path audio, double duration, BiConsumer<Float, String> progress) {
+                assertThat(duration).isEqualTo(30);
                 recognizes.incrementAndGet();
                 if (silent) return new RecognitionReport(List.of(), List.of());
                 var item = new RecognizedItem();
@@ -163,7 +169,7 @@ class PipelinePartialResultTest {
                 item.setStartTime(1);
                 item.setEndTime(3);
                 var issues = recognitionPartial
-                        ? List.of(new TaskIssue("recognizing", "asr_segment_failed", "missing", 10.0, 20.0)) : List.<TaskIssue>of();
+                        ? List.of(new TaskIssue(TaskStage.RECOGNIZING, "asr_segment_failed", "missing", 10.0, 20.0)) : List.<TaskIssue>of();
                 return new RecognitionReport(List.of(item), issues);
             }
         };
@@ -181,7 +187,12 @@ class PipelinePartialResultTest {
                 Files.writeString(output, "fixture");
             }
         };
-        return new PipelineProcessor(props, new FileManager(props), downloader, audio, asr, translator,
-                new SubtitleGenerator(), burner, new ProgressWebSocketHandler(null), Runnable::run);
+        var files = new FileManager(props);
+        var store = new TaskStore(props, files);
+        store.load();
+        var subtitles = new SubtitleGenerator();
+        var media = new MediaPipeline(store, files, downloader, audio, asr, translator,
+                subtitles, burner, new ProgressWebSocketHandler(store));
+        return new PipelineProcessor(props, files, store, media, subtitles, Runnable::run);
     }
 }

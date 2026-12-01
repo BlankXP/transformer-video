@@ -4,8 +4,12 @@ import com.bili.translator.config.AppProperties;
 import com.bili.translator.config.JwtAuthFilter;
 import com.bili.translator.config.WsAuthInterceptor;
 import com.bili.translator.model.ProcessRequest;
+import com.bili.translator.model.DownloadTicketRequest;
 import com.bili.translator.pipeline.PipelineProcessor;
+import com.bili.translator.pipeline.TaskStore;
+import com.bili.translator.pipeline.MediaPipeline;
 import com.bili.translator.service.FileManager;
+import com.bili.translator.service.AccessTicketService;
 import com.bili.translator.service.TaskAccessService;
 import com.bili.translator.service.VideoDownloader;
 import com.bili.translator.util.JwtUtil;
@@ -51,14 +55,57 @@ class VideoAccessTest {
                 return Files.writeString(dir.resolve("video.mp4"), "0123456789");
             }
         };
-        var processor = new PipelineProcessor(properties, new FileManager(properties), downloader,
-                null, null, null, null, null, new ProgressWebSocketHandler(null), Runnable::run);
+        var files = new FileManager(properties);
+        var store = new TaskStore(properties, files);
+        var media = new MediaPipeline(store, files, downloader, null, null, null, null, null,
+                new ProgressWebSocketHandler(store));
+        var processor = new PipelineProcessor(properties, files, store, media, null, Runnable::run);
         var request = new ProcessRequest();
         request.setUrl("BV1xx411c7mD");
         request.setTranslateSubtitles(false);
         id = processor.submit(request).taskId();
-        mvc = MockMvcBuilders.standaloneSetup(new VideoController(processor, taskAccess))
+        mvc = MockMvcBuilders.standaloneSetup(new VideoController(processor, taskAccess),
+                        new DownloadController(processor, new AccessTicketService()))
                 .addFilters(new JwtAuthFilter(properties)).build();
+    }
+
+    @Test
+    void progressIsLightweightAndHistoryKeepsTheLegacyList() throws Exception {
+        String progress = "/api/video/" + id + "/progress";
+        mvc.perform(get(progress)).andExpect(status().isUnauthorized());
+        mvc.perform(get(progress).header("Authorization", authorization))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.stage").value("completed"))
+                .andExpect(jsonPath("$.progress").value(1.0))
+                .andExpect(jsonPath("$.subtitles").doesNotExist())
+                .andExpect(jsonPath("$.issues").doesNotExist())
+                .andExpect(jsonPath("$.url").doesNotExist());
+        mvc.perform(get("/api/video/tasks/page").param("limit", "1").header("Authorization", authorization))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].stage").value("completed"))
+                .andExpect(jsonPath("$.items[0].subtitles").doesNotExist());
+        mvc.perform(get("/api/video/tasks/page").param("cursor", "invalid").header("Authorization", authorization))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get("/api/video/tasks").header("Authorization", authorization))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[0].stage").value("completed"));
+    }
+
+    @Test
+    void directAndTicketDownloadsServeTheSameArtifact() throws Exception {
+        String direct = "/api/video/" + id + "/download";
+        var mapper = new ObjectMapper();
+        String response = mvc.perform(post("/api/download-ticket").header("Authorization", authorization)
+                        .contentType("application/json")
+                        .content(mapper.writeValueAsString(new DownloadTicketRequest(id, "video"))))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        String ticket = mapper.readTree(response).path("ticket").asText();
+        String filename = "attachment; filename=\"" + id + "_video.mp4\"";
+        mvc.perform(get(direct).header("Authorization", authorization))
+                .andExpect(status().isOk()).andExpect(header().string("Content-Disposition", filename))
+                .andExpect(content().string("0123456789"));
+        mvc.perform(get("/api/download/" + ticket))
+                .andExpect(status().isOk()).andExpect(header().string("Content-Disposition", filename))
+                .andExpect(content().string("0123456789"));
+        mvc.perform(get("/api/download/" + ticket)).andExpect(status().isGone());
     }
 
     @Test

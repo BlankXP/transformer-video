@@ -10,7 +10,7 @@ import java.util.List;
  */
 public record TaskDetail(
         String taskId,
-        String stage,
+        TaskStage stage,
         double progress,
         String message,
         long createdAt,

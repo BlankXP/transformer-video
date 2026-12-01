@@ -29,6 +29,7 @@ function ProgressPanel({ stage, progress, message }: Props) {
   const isCompleted = stage === "completed";
   const isFailed = stage === "failed";
   const terminal = isTerminalStage(stage);
+  const percent = Math.min(100, Math.max(0, Math.round(progress * 100)));
 
   return (
     <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 space-y-3">
@@ -37,8 +38,8 @@ function ProgressPanel({ stage, progress, message }: Props) {
         const isDone = isCompleted || i < stageIndex;
         const isCurrent = s.key === stage && !isCompleted && !isFailed;
         return (
-          <div key={s.key} className="flex items-center gap-2">
-            <span className={`w-5 h-5 flex items-center justify-center rounded-full text-xs ${
+          <div key={s.key} aria-current={isCurrent ? "step" : undefined} className="flex items-center gap-2">
+            <span aria-hidden="true" className={`w-5 h-5 flex items-center justify-center rounded-full text-xs ${
               isDone ? "bg-green-500 text-white" : isCurrent ? "bg-blue-500 text-white animate-pulse" : "bg-gray-200 text-gray-400"
             }`}>
               {isDone ? "✓" : i + 1}
@@ -51,10 +52,11 @@ function ProgressPanel({ stage, progress, message }: Props) {
       })}
       {!terminal && (
         <div className="mt-3">
-          <div className="w-full bg-gray-200 rounded-full h-2">
+          <div role="progressbar" aria-label="任务进度" aria-valuenow={percent} aria-valuetext={message || undefined}
+            className="w-full bg-gray-200 rounded-full h-2">
             <div
               className="bg-blue-500 h-2 rounded-full transition-all duration-300"
-              style={{ width: `${Math.round(progress * 100)}%` }}
+              style={{ width: `${percent}%` }}
             />
           </div>
           <p className="text-xs text-gray-500 mt-1">{message}</p>

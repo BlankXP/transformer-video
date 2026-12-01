@@ -2,7 +2,7 @@ package com.bili.translator.pipeline;
 
 import org.junit.jupiter.api.Test;
 
-import static com.bili.translator.pipeline.PipelineProcessor.normalizeUrl;
+import static com.bili.translator.pipeline.TaskKey.normalizeUrl;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class PipelineProcessorNormalizeUrlTest {

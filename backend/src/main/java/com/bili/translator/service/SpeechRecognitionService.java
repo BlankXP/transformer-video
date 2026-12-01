@@ -6,11 +6,11 @@ import com.alibaba.dashscope.audio.asr.recognition.RecognitionResult;
 import com.alibaba.dashscope.common.ResultCallback;
 import com.bili.translator.config.AppProperties;
 import com.bili.translator.model.TaskIssue;
+import com.bili.translator.model.TaskStage;
 import com.fasterxml.jackson.core.type.TypeReference;
 import java.io.IOException;
 import java.nio.file.StandardCopyOption;
 import com.bili.translator.util.ProcessRunner;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -57,8 +57,7 @@ public class SpeechRecognitionService {
 
     public record RecognitionReport(List<RecognizedItem> items, List<TaskIssue> issues) {}
 
-    public RecognitionReport recognize(Path audioPath, BiConsumer<Float, String> progress) throws Exception {
-        double duration = getAudioDuration(audioPath);
+    public RecognitionReport recognize(Path audioPath, double duration, BiConsumer<Float, String> progress) throws Exception {
         if (!Double.isFinite(duration) || duration <= 0 || duration > appProperties.getMaxVideoDuration() + 1) {
             throw new IOException("音频时长无效");
         }
@@ -88,7 +87,7 @@ public class SpeechRecognitionService {
             } catch (Exception e) {
                 log.warn("语音片段处理失败: segment={}, error={}", i + 1, e.getClass().getSimpleName());
                 String code = e instanceof ExternalCallBudget.Exhausted ? "asr_budget" : "asr_segment_failed";
-                issues.add(new TaskIssue("recognizing", code, "该时段未完成语音识别", segment.start, segment.end));
+                issues.add(new TaskIssue(TaskStage.RECOGNIZING, code, "该时段未完成语音识别", segment.start, segment.end));
             }
             if (progress != null) progress.accept((i + 1f) / segments.size(), "语音识别 " + (i + 1) + "/" + segments.size());
         }
@@ -362,18 +361,6 @@ public class SpeechRecognitionService {
                 log.debug("关闭语音识别连接失败: {}", e.getMessage());
             }
         }
-    }
-
-    private double getAudioDuration(Path audioPath) throws Exception {
-        ProcessRunner.ProcessResult result = ProcessRunner.run(
-            List.of("ffprobe", "-v", "quiet", "-protocol_whitelist", "file,pipe", "-print_format", "json", "-show_format", audioPath.toString()),
-            Duration.ofSeconds(30));
-
-        if (!result.isSuccess()) throw new IOException("无法验证音频时长");
-        JsonNode root = objectMapper.readTree(result.output());
-        double duration = root.path("format").path("duration").asDouble();
-        log.debug("获取音频时长: path={}, duration={}s", audioPath, duration);
-        return duration;
     }
 
     static class AudioSegment {

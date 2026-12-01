@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -39,14 +40,17 @@ public class AudioExtractor {
     public double getDuration(Path audioPath) throws Exception {
         ProcessRunner.ProcessResult result = ProcessRunner.run(
             List.of("ffprobe",
-                "-v", "quiet",
+                "-v", "quiet", "-protocol_whitelist", "file,pipe",
                 "-print_format", "json",
                 "-show_format",
                 audioPath.toString()),
             Duration.ofSeconds(30));
 
+        if (!result.isSuccess()) throw new IOException("无法验证音频时长");
         JsonNode root = MAPPER.readTree(result.output());
-        return root.path("format").path("duration").asDouble();
+        double duration = root == null ? 0 : root.path("format").path("duration").asDouble();
+        if (!Double.isFinite(duration) || duration <= 0) throw new IOException("音频时长无效");
+        return duration;
     }
 
     /** 解码整条音轨，预留 2 倍视频上限 + 10 分钟余量 */

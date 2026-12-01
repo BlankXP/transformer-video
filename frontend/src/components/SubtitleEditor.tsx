@@ -8,13 +8,7 @@ interface Props {
 }
 
 function SubtitleEditor({ subtitles, onSave, disabled }: Props) {
-  const [prevSubtitles, setPrevSubtitles] = useState(subtitles);
   const [editedSubtitles, setEditedSubtitles] = useState<SubtitleEntry[]>(subtitles);
-
-  if (prevSubtitles !== subtitles) {
-    setPrevSubtitles(subtitles);
-    setEditedSubtitles(subtitles);
-  }
 
   const handleTranslatedTextChange = (index: number, value: string) => {
     const updated = [...editedSubtitles];
@@ -35,6 +29,7 @@ function SubtitleEditor({ subtitles, onSave, disabled }: Props) {
       <div className="flex items-center justify-between">
         <h3 className="text-sm font-semibold text-gray-700">字幕编辑</h3>
         <button
+          type="button"
           onClick={() => onSave(editedSubtitles)}
           disabled={disabled}
           className="px-3 py-1.5 text-sm bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:bg-gray-300 disabled:cursor-not-allowed transition"
@@ -51,6 +46,7 @@ function SubtitleEditor({ subtitles, onSave, disabled }: Props) {
             </div>
             <p className="text-sm text-gray-700">{sub.source_text}</p>
             <textarea
+              aria-label={`第 ${sub.index} 条译文（${sub.start_time} 到 ${sub.end_time}）`}
               value={sub.translated_text}
               onChange={(e) => handleTranslatedTextChange(i, e.target.value)}
               className="w-full text-sm px-2 py-1 border border-gray-200 rounded focus:ring-1 focus:ring-blue-500 outline-none resize-none"

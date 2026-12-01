@@ -3,6 +3,7 @@ package com.bili.translator.service;
 import com.bili.translator.config.AppProperties;
 import com.bili.translator.model.SubtitleEntry;
 import com.bili.translator.model.TaskIssue;
+import com.bili.translator.model.TaskStage;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import okhttp3.MediaType;
@@ -105,7 +106,7 @@ public class TranslatorService {
         for (var item : items) {
             String translated = translations.get(cue(item));
             if (translated == null && item.getText() != null && !item.getText().isBlank()) {
-                issues.add(new TaskIssue("translating", failureCode, "该字幕暂无译文", item.getStartTime(), item.getEndTime()));
+                issues.add(new TaskIssue(TaskStage.TRANSLATING, failureCode, "该字幕暂无译文", item.getStartTime(), item.getEndTime()));
             }
             results.add(new TranslatedItem(item.getText(), translated == null ? "" : translated, item.getStartTime(), item.getEndTime()));
         }

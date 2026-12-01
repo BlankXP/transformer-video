@@ -176,17 +176,17 @@ function App() {
             </ul>
           </details>
         )}
-        {authenticated && status && (
+        {authenticated && status && isTerminalStage(status.stage) && (
           <SubtitleEditor
             key={status.task_id + ":" + run + ":" + status.subtitle_revision}
             subtitles={status.subtitles}
             onSave={subtitles => handleSaveSubtitles(status.task_id, status.subtitle_revision, subtitles)}
-            disabled={loading || !isTerminalStage(status.stage)}
+            disabled={loading}
           />
         )}
         {authenticated && <DownloadPanel taskId={taskId} task={status} />}
         {authenticated && <TaskHistoryPanel
-          authenticated={authenticated}
+          selectedTaskId={taskId}
           onTaskSelect={selectTask}
           onRetry={selectTask}
           onDelete={clearTask}

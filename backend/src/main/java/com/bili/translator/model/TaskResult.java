@@ -4,16 +4,16 @@ import java.util.List;
 
 public class TaskResult {
 
-    private volatile String videoPath;
-    private volatile String srtPath;
-    private volatile String recognizedTextPath;
-    private volatile String burnedVideoPath;
-    private volatile List<SubtitleEntry> subtitles;
-    private volatile double duration;
+    private String videoPath;
+    private String srtPath;
+    private String recognizedTextPath;
+    private String burnedVideoPath;
+    private List<SubtitleEntry> subtitles;
+    private double duration;
     private String completedSteps;
     private String audioPath;
-    private volatile List<TaskIssue> issues = List.of();
-    private volatile long subtitleRevision;
+    private List<TaskIssue> issues = List.of();
+    private long subtitleRevision;
 
     public TaskResult() {}
 
@@ -22,11 +22,12 @@ public class TaskResult {
         srtPath = source.srtPath;
         recognizedTextPath = source.recognizedTextPath;
         burnedVideoPath = source.burnedVideoPath;
-        subtitles = source.subtitles;
+        subtitles = source.subtitles == null ? null : source.subtitles.stream()
+                .map(entry -> entry == null ? null : new SubtitleEntry(entry)).toList();
         duration = source.duration;
         completedSteps = source.completedSteps;
         audioPath = source.audioPath;
-        issues = source.issues;
+        issues = List.copyOf(source.getIssues());
         subtitleRevision = source.subtitleRevision;
     }
 

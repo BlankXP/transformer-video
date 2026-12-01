@@ -1,6 +1,13 @@
 package com.bili.translator.model;
 
 public class ProcessRequest {
+    public ProcessRequest() {}
+
+    public ProcessRequest(ProcessRequest source) {
+        url = source.url;
+        targetLanguage = source.targetLanguage;
+        translateSubtitles = source.translateSubtitles;
+    }
 
     private String url;
     private String targetLanguage;

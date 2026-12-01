@@ -3,8 +3,10 @@ package com.bili.translator.controller;
 import com.bili.translator.config.JwtAuthFilter;
 import com.bili.translator.model.ProcessRequest;
 import com.bili.translator.model.TaskDetail;
-import com.bili.translator.model.TaskResult;
-import com.bili.translator.model.TaskStatus;
+import com.bili.translator.model.TaskArtifact;
+import com.bili.translator.model.TaskPage;
+import com.bili.translator.model.TaskProgress;
+import com.bili.translator.pipeline.TaskStorageException;
 import com.bili.translator.model.TaskSummary;
 import com.bili.translator.pipeline.PipelineProcessor;
 import com.bili.translator.service.TaskAccessService;
@@ -13,7 +15,6 @@ import com.bili.translator.util.VideoUrlValidator;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -59,7 +60,7 @@ public class VideoController {
         PipelineProcessor.CreateResult created;
         try {
             created = processor.submit(request);
-        } catch (PipelineProcessor.TaskRejectedException | PipelineProcessor.TaskStorageException e) {
+        } catch (PipelineProcessor.TaskRejectedException | TaskStorageException e) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(Map.of("error", e.getMessage()));
         }
@@ -74,17 +75,27 @@ public class VideoController {
         return ResponseEntity.ok(processor.listSummaries());
     }
 
+    @GetMapping("/tasks/page")
+    public ResponseEntity<TaskPage> listTaskPage(@RequestParam(defaultValue = "20") int limit,
+                                                 @RequestParam(required = false) String cursor) {
+        try {
+            return ResponseEntity.ok(processor.listPage(limit, cursor));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().build();
+        }
+    }
+
     @GetMapping("/find")
     public ResponseEntity<?> findByUrl(@RequestParam String url) {
-        TaskStatus status = processor.findByUrl(url);
+        TaskProgress status = processor.findByUrl(url);
         if (status == null) {
             return ResponseEntity.ok(Map.of("exists", false));
         }
         // 只回必要字段，避免把输入 URL、服务器路径、字幕内容一并吐出
         return ResponseEntity.ok(Map.of(
                 "exists", true,
-                "task_id", status.getTaskId(),
-                "stage", status.getStage()));
+                "task_id", status.taskId(),
+                "stage", status.stage()));
     }
 
     @PostMapping("/{taskId}/retry")
@@ -95,7 +106,7 @@ public class VideoController {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         } catch (IllegalStateException e) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
-        } catch (PipelineProcessor.TaskRejectedException | PipelineProcessor.TaskStorageException e) {
+        } catch (PipelineProcessor.TaskRejectedException | TaskStorageException e) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(Map.of("error", e.getMessage()));
         }
@@ -105,11 +116,12 @@ public class VideoController {
 
     @GetMapping("/{taskId}/status")
     public ResponseEntity<TaskDetail> getTaskStatus(@PathVariable String taskId) {
-        TaskStatus status = processor.getTaskStatus(taskId);
-        if (status == null) {
-            return ResponseEntity.notFound().build();
-        }
-        return ResponseEntity.ok(processor.toDetail(status));
+        return ResponseEntity.ofNullable(processor.detail(taskId));
+    }
+
+    @GetMapping("/{taskId}/progress")
+    public ResponseEntity<TaskProgress> getTaskProgress(@PathVariable String taskId) {
+        return ResponseEntity.ofNullable(processor.progress(taskId));
     }
 
     @DeleteMapping("/{taskId}")
@@ -119,7 +131,7 @@ public class VideoController {
             deleted = processor.deleteTask(taskId);
         } catch (IllegalStateException e) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
-        } catch (PipelineProcessor.TaskStorageException e) {
+        } catch (TaskStorageException e) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("error", e.getMessage()));
         }
         if (!deleted) {
@@ -137,9 +149,8 @@ public class VideoController {
             default -> null;
         };
         if (scope == null) return ResponseEntity.badRequest().body(Map.of("error", "无效的票据用途"));
-        TaskStatus status = processor.getTaskStatus(taskId);
-        if (status == null || scope == TaskAccessService.Purpose.PREVIEW
-                && (status.getResult() == null || status.getResult().getVideoPath() == null)) {
+        if (processor.progress(taskId) == null || scope == TaskAccessService.Purpose.PREVIEW
+                && processor.artifact(taskId, TaskArtifact.VIDEO) == null) {
             return ResponseEntity.notFound().build();
         }
         TaskAccessService.Ticket ticket = taskAccess.issue(taskId, scope);
@@ -158,15 +169,8 @@ public class VideoController {
                 && !taskAccess.permits(ticket, taskId, TaskAccessService.Purpose.PREVIEW)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).header(HttpHeaders.CACHE_CONTROL, "no-store").build();
         }
-        TaskResult result = processor.getTaskResult(taskId);
-        if (result == null || result.getVideoPath() == null) {
-            return ResponseEntity.notFound().build();
-        }
-
-        Path videoPath = Path.of(result.getVideoPath());
-        if (!Files.isRegularFile(videoPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-            return ResponseEntity.notFound().build();
-        }
+        Path videoPath = processor.artifact(taskId, TaskArtifact.VIDEO);
+        if (!ArtifactResponse.isAvailable(videoPath)) return ResponseEntity.notFound().build();
 
         long fileSize;
         try {
@@ -221,47 +225,13 @@ public class VideoController {
         };
     }
 
-    /**
-     * 下载原始视频（未烧录字幕）。
-     *
-     * <p>此前「仅下载、不翻译」模式没有任何下载入口：{@code /stream} 只能在线播放，
-     * {@code /burned} 在未烧录时不存在，用户只能对着播放器另存。
-     */
     @GetMapping("/{taskId}/download")
     public ResponseEntity<Resource> downloadVideo(@PathVariable String taskId) {
-        TaskResult result = processor.getTaskResult(taskId);
-        if (result == null || result.getVideoPath() == null) {
-            return ResponseEntity.notFound().build();
-        }
-
-        Path videoPath = Path.of(result.getVideoPath());
-        if (!Files.isRegularFile(videoPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-            return ResponseEntity.notFound().build();
-        }
-
-        Resource resource = new FileSystemResource(videoPath);
-        return ResponseEntity.ok()
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + taskId + "_video.mp4\"")
-                .contentType(MediaType.APPLICATION_OCTET_STREAM)
-                .body(resource);
+        return ArtifactResponse.attachment(processor.artifact(taskId, TaskArtifact.VIDEO), taskId, TaskArtifact.VIDEO);
     }
 
     @GetMapping("/{taskId}/burned")
     public ResponseEntity<Resource> downloadBurnedVideo(@PathVariable String taskId) {
-        TaskResult result = processor.getTaskResult(taskId);
-        if (result == null || result.getBurnedVideoPath() == null) {
-            return ResponseEntity.notFound().build();
-        }
-
-        Path videoPath = Path.of(result.getBurnedVideoPath());
-        if (!Files.isRegularFile(videoPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-            return ResponseEntity.notFound().build();
-        }
-
-        Resource resource = new FileSystemResource(videoPath);
-        return ResponseEntity.ok()
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + taskId + "_burned.mp4\"")
-                .contentType(MediaType.APPLICATION_OCTET_STREAM)
-                .body(resource);
+        return ArtifactResponse.attachment(processor.artifact(taskId, TaskArtifact.BURNED), taskId, TaskArtifact.BURNED);
     }
 }

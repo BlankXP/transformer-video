@@ -1,6 +1,9 @@
 package com.bili.translator.service;
 
+import com.bili.translator.model.TaskArtifact;
 import org.springframework.stereotype.Service;
+
+import java.nio.file.Path;
 
 import java.util.Map;
 import java.util.UUID;
@@ -27,14 +30,14 @@ public class AccessTicketService {
 
     private final Map<String, Ticket> tickets = new ConcurrentHashMap<>();
 
-    public record Ticket(String taskId, String kind, String path, String filename, String contentType, long expiresAt) {
+    public record Ticket(String taskId, TaskArtifact kind, Path path, long expiresAt) {
     }
 
     /** 申请票据，返回不可枚举的票据 ID */
-    public String issue(String taskId, String kind, String path, String filename, String contentType) {
+    public String issue(String taskId, TaskArtifact kind, Path path) {
         purgeIfNeeded();
         String id = UUID.randomUUID().toString();
-        tickets.put(id, new Ticket(taskId, kind, path, filename, contentType, System.currentTimeMillis() + TTL_MILLIS));
+        tickets.put(id, new Ticket(taskId, kind, path, System.currentTimeMillis() + TTL_MILLIS));
         return id;
     }
 

@@ -1,4 +1,4 @@
-import type { ProcessRequest, TaskDetail, TaskSummary, SubtitleEntry } from '../types';
+import type { ProcessRequest, TaskDetail, TaskProgress, TaskPage, SubtitleEntry } from '../types';
 
 // 默认留空表示同源，开发期经 Vite 代理访问后端。
 // 仅在前端与后端分离部署（不同域名）时才需要设置 VITE_API_BASE_URL（构建期生效）。
@@ -42,6 +42,16 @@ export class AuthError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'AuthError';
+  }
+}
+
+export class HttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
   }
 }
 
@@ -97,7 +107,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
     const message = (data as { error?: string }).error;
-    throw new Error(message || `请求失败（HTTP ${response.status}）`);
+    throw new HttpError(response.status, message || `请求失败（HTTP ${response.status}）`);
   }
 
   if (response.status === 204) {
@@ -124,8 +134,14 @@ export function submitTask(payload: ProcessRequest, signal?: AbortSignal): Promi
   });
 }
 
-export function listTasks(signal?: AbortSignal): Promise<TaskSummary[]> {
-  return request<TaskSummary[]>('/api/video/tasks', { signal });
+export function listTaskPage(cursor: string | null, signal?: AbortSignal): Promise<TaskPage> {
+  const params = new URLSearchParams({ limit: '20' });
+  if (cursor !== null) params.set('cursor', cursor);
+  return request<TaskPage>(`/api/video/tasks/page?${params}`, { signal });
+}
+
+export function getTaskProgress(taskId: string, signal?: AbortSignal): Promise<TaskProgress> {
+  return request<TaskProgress>(`/api/video/${taskId}/progress`, { signal });
 }
 
 export function retryTask(taskId: string, signal?: AbortSignal): Promise<{ task_id: string }> {

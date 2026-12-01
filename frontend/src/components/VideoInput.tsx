@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { ProcessRequest } from "../types";
 
 const LANGUAGES = [
@@ -20,6 +20,7 @@ interface Props {
 }
 
 function VideoInput({ onSubmit, loading, authenticated, onLoginClick, initialUrl }: Props) {
+  const formId = useId();
   const [url, setUrl] = useState(initialUrl ?? "");
   const [targetLanguage, setTargetLanguage] = useState("en");
   const [translateSubtitles, setTranslateSubtitles] = useState(true);
@@ -40,10 +41,12 @@ function VideoInput({ onSubmit, loading, authenticated, onLoginClick, initialUrl
   };
 
   return (
-    <form onSubmit={handleSubmit} className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 space-y-4">
+    <form onSubmit={handleSubmit} aria-busy={loading} className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 space-y-4">
       <div>
-        <label className="block text-sm font-medium text-gray-700 mb-1">视频链接</label>
+        <label htmlFor={formId + "-url"} className="block text-sm font-medium text-gray-700 mb-1">视频链接</label>
         <input
+          id={formId + "-url"}
+          name="video-url"
           type="text"
           value={url}
           onChange={(e) => setUrl(e.target.value)}
@@ -54,8 +57,10 @@ function VideoInput({ onSubmit, loading, authenticated, onLoginClick, initialUrl
       </div>
       <div className="flex gap-4">
         <div className="flex-1">
-          <label className="block text-sm font-medium text-gray-700 mb-1">翻译为目标语言</label>
+          <label htmlFor={formId + "-language"} className="block text-sm font-medium text-gray-700 mb-1">翻译为目标语言</label>
           <select
+            id={formId + "-language"}
+            name="target-language"
             value={targetLanguage}
             onChange={(e) => setTargetLanguage(e.target.value)}
             className="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition"
@@ -76,13 +81,14 @@ function VideoInput({ onSubmit, loading, authenticated, onLoginClick, initialUrl
               if (authenticated) setTranslateSubtitles(e.target.checked);
             }}
             className="sr-only peer"
+            aria-describedby={authenticated ? formId + "-translate-description" : undefined}
             disabled={loading || !authenticated}
           />
-          <div className={`w-11 h-6 peer-focus:outline-none peer-focus:ring-2 peer-focus:ring-blue-300 rounded-full peer after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all ${authenticated ? 'peer-checked:bg-blue-600 peer-checked:after:translate-x-full' : 'bg-gray-200'} ${authenticated ? 'bg-gray-200 peer-checked:after:translate-x-full' : ''}`}></div>
+          <span aria-hidden="true" className="w-11 h-6 rounded-full bg-gray-200 peer-focus-visible:ring-2 peer-focus-visible:ring-blue-600 peer-focus-visible:ring-offset-2 peer-checked:bg-blue-600 peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all" />
           <span className={`ms-3 text-sm font-medium ${authenticated ? 'text-gray-700' : 'text-gray-400'}`}>翻译字幕</span>
         </label>
         {authenticated ? (
-          <span className="text-xs text-gray-400">关闭则仅下载视频，不生成字幕</span>
+          <span id={formId + "-translate-description"} className="text-xs text-gray-600">关闭则仅下载视频，不生成字幕</span>
         ) : (
           <button type="button" onClick={onLoginClick} className="text-xs text-blue-600 hover:text-blue-700 transition">
             登录后可使用翻译字幕功能
