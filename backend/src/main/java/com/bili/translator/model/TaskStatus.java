@@ -3,10 +3,10 @@ package com.bili.translator.model;
 public class TaskStatus {
 
     private String taskId;
-    private String stage;
-    private double progress = 0.0;
-    private String message = "";
-    private TaskResult result;
+    private volatile String stage;
+    private volatile double progress = 0.0;
+    private volatile String message = "";
+    private volatile TaskResult result;
     private ProcessRequest request;
     private long createdAt;
 

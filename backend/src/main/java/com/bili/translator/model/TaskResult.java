@@ -4,14 +4,36 @@ import java.util.List;
 
 public class TaskResult {
 
-    private String videoPath;
-    private String srtPath;
-    private String recognizedTextPath;
-    private String burnedVideoPath;
-    private List<SubtitleEntry> subtitles;
-    private double duration;
+    private volatile String videoPath;
+    private volatile String srtPath;
+    private volatile String recognizedTextPath;
+    private volatile String burnedVideoPath;
+    private volatile List<SubtitleEntry> subtitles;
+    private volatile double duration;
     private String completedSteps;
     private String audioPath;
+    private volatile List<TaskIssue> issues = List.of();
+    private volatile long subtitleRevision;
+
+    public TaskResult() {}
+
+    public TaskResult(TaskResult source) {
+        videoPath = source.videoPath;
+        srtPath = source.srtPath;
+        recognizedTextPath = source.recognizedTextPath;
+        burnedVideoPath = source.burnedVideoPath;
+        subtitles = source.subtitles;
+        duration = source.duration;
+        completedSteps = source.completedSteps;
+        audioPath = source.audioPath;
+        issues = source.issues;
+        subtitleRevision = source.subtitleRevision;
+    }
+
+    public List<TaskIssue> getIssues() { return issues == null ? List.of() : issues; }
+    public void setIssues(List<TaskIssue> value) { issues = value; }
+    public long getSubtitleRevision() { return subtitleRevision; }
+    public void setSubtitleRevision(long value) { subtitleRevision = value; }
 
     public String getVideoPath() {
         return videoPath;

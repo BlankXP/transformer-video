@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import type { ProcessRequest } from "../types";
 
 const LANGUAGES = [
@@ -20,15 +20,9 @@ interface Props {
 }
 
 function VideoInput({ onSubmit, loading, authenticated, onLoginClick, initialUrl }: Props) {
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(initialUrl ?? "");
   const [targetLanguage, setTargetLanguage] = useState("en");
   const [translateSubtitles, setTranslateSubtitles] = useState(true);
-
-  useEffect(() => {
-    if (initialUrl) {
-      setUrl(initialUrl);
-    }
-  }, [initialUrl]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();

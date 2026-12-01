@@ -22,5 +22,7 @@ public record TaskDetail(
         boolean hasSrt,
         boolean hasRecognizedText,
         double duration,
-        List<SubtitleEntry> subtitles) {
+        List<SubtitleEntry> subtitles,
+        long subtitleRevision,
+        List<TaskIssue> issues) {
 }

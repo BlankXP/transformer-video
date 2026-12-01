@@ -6,12 +6,14 @@ import org.slf4j.LoggerFactory;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
@@ -38,6 +40,8 @@ public final class ProcessRunner {
      * 极端情况下多个进程同时超时需要排几秒队，可以接受。
      */
     private static final ScheduledThreadPoolExecutor WATCHDOG = createWatchdog();
+    private static final ScheduledThreadPoolExecutor RESOURCE_MONITOR = createWatchdog();
+    private static final ThreadLocal<Runnable> RESOURCE_CHECK = new ThreadLocal<>();
 
     /**
      * 构造看门狗实例。
@@ -67,57 +71,111 @@ public final class ProcessRunner {
     private ProcessRunner() {
     }
 
+    public static void withinResourceBudget(Runnable check, Runnable processing) {
+        RESOURCE_CHECK.set(check);
+        try {
+            processing.run();
+        } finally {
+            RESOURCE_CHECK.remove();
+        }
+    }
+
     public static ProcessResult run(List<String> command, Duration timeout) throws Exception {
         return run(command, timeout, null);
     }
 
     public static ProcessResult run(List<String> command, Duration timeout, Consumer<String> onLine) throws Exception {
-        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        return execute(command, timeout, onLine, null);
+    }
+
+    public static ProcessResult runInDirectory(List<String> command, Duration timeout, Path directory) throws Exception {
+        return execute(command, timeout, null, directory);
+    }
+
+    private static ProcessResult execute(List<String> command, Duration timeout, Consumer<String> onLine,
+                                         Path directory) throws Exception {
+        Runnable check = RESOURCE_CHECK.get();
+        if (check != null) check.run();
+        ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true);
+        if (directory != null) builder.directory(directory.toFile());
+        Process process = builder.start();
         long deadline = System.nanoTime() + timeout.toNanos();
 
         StringBuilder captured = new StringBuilder();
         AtomicBoolean killed = new AtomicBoolean(false);
+        AtomicReference<RuntimeException> resourceFailure = new AtomicReference<>();
 
         ScheduledFuture<?> killer = WATCHDOG.schedule(() -> {
             killed.set(true);
             log.warn("子进程超时（{}s），强制终止: {}", timeout.toSeconds(), command.get(0));
             killTree(process);
         }, timeout.toMillis(), TimeUnit.MILLISECONDS);
+        ScheduledFuture<?> monitor = check == null ? null : RESOURCE_MONITOR.scheduleWithFixedDelay(() -> {
+            if (!process.isAlive() || resourceFailure.get() != null) return;
+            try {
+                check.run();
+            } catch (RuntimeException e) {
+                resourceFailure.set(e);
+                killTree(process);
+            }
+        }, 1, 1, TimeUnit.SECONDS);
 
         try {
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    if (captured.length() < MAX_CAPTURE_CHARS) {
-                        captured.append(line).append('\n');
-                    }
-                    if (onLine != null) {
-                        try {
-                            onLine.accept(line);
-                        } catch (Exception e) {
-                            log.debug("处理子进程输出行失败: {}", e.getMessage());
-                        }
-                    }
-                }
+                collectOutput(reader, captured, onLine);
+            } catch (java.io.IOException e) {
+                if (resourceFailure.get() != null) throw resourceFailure.get();
+                if (!killed.get()) throw e;
             }
 
             long remainMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
             boolean finished = remainMs > 0 && process.waitFor(remainMs, TimeUnit.MILLISECONDS);
 
+            if (resourceFailure.get() != null) throw resourceFailure.get();
             if (!finished || killed.get()) {
                 killTree(process);
                 throw new ProcessTimeoutException(
                         "子进程超时（" + timeout.toSeconds() + "s）: " + command.get(0));
             }
 
+            if (check != null) check.run();
             return new ProcessResult(process.exitValue(), captured.toString());
         } finally {
             killer.cancel(false);
+            if (monitor != null) monitor.cancel(false);
             if (process.isAlive()) {
                 killTree(process);
             }
         }
+    }
+
+    private static void collectOutput(BufferedReader reader, StringBuilder captured, Consumer<String> onLine)
+            throws java.io.IOException {
+        char[] buffer = new char[8192];
+        StringBuilder line = new StringBuilder();
+        int count;
+        while ((count = reader.read(buffer)) >= 0) {
+            for (int i = 0; i < count; i++) {
+                char c = buffer[i];
+                if (c == '\n' || c == '\r') {
+                    emitLine(line, captured, onLine);
+                    line.setLength(0);
+                } else if (line.length() < 16_384) {
+                    line.append(c);
+                }
+            }
+        }
+        emitLine(line, captured, onLine);
+    }
+
+    private static void emitLine(StringBuilder line, StringBuilder captured, Consumer<String> onLine) {
+        if (line.isEmpty()) return;
+        int available = MAX_CAPTURE_CHARS - captured.length();
+        if (available > 0) {
+            captured.append(line, 0, Math.min(available - 1, line.length())).append('\n');
+        }
+        if (onLine != null) onLine.accept(line.toString());
     }
 
     /**

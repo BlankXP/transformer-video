@@ -6,7 +6,17 @@ export type TaskStage =
   | "generating_subtitle"
   | "burning_subtitle"
   | "completed"
+  | "partial"
+  | "no_speech"
   | "failed";
+
+export function isRetryableStage(stage: TaskStage | null | undefined) {
+  return stage === "partial" || stage === "failed";
+}
+
+export function isTerminalStage(stage: TaskStage | null | undefined) {
+  return stage === "completed" || stage === "no_speech" || isRetryableStage(stage);
+}
 
 /**
  * 任务摘要：列表接口返回。
@@ -34,6 +44,16 @@ export interface TaskSummary {
 /** 任务详情：单任务查询返回，额外带字幕内容供编辑器使用 */
 export interface TaskDetail extends Omit<TaskSummary, "subtitle_count"> {
   subtitles: SubtitleEntry[];
+  subtitle_revision: number;
+  issues: TaskIssue[];
+}
+
+export interface TaskIssue {
+  stage: TaskStage;
+  code: string;
+  message: string;
+  start_seconds?: number | null;
+  end_seconds?: number | null;
 }
 
 export interface SubtitleEntry {

@@ -8,10 +8,16 @@ import org.springframework.stereotype.Component;
 public class AppProperties {
 
     private String dashscopeApiKey;
+    private String dashscopeHttpBaseUrl = "https://dashscope.aliyuncs.com/api/v1";
     private String openrouterApiKey;
     private String openrouterModel = "openai/gpt-oss-120b:free";
     private String tempDir = "./temp";
     private int maxVideoDuration = 3600;
+    private long maxVideoBytes = 1_073_741_824L;
+    private long maxTaskBytes = 3_221_225_472L;
+    private long maxTempBytes = 21_474_836_480L;
+    private long minFreeBytes = 536_870_912L;
+    private String mediaDownloadProxy = "";
     private int audioSegmentDuration = 300;
     private String asrModel = "paraformer-realtime-v2";
     /**
@@ -56,6 +62,9 @@ public class AppProperties {
         this.dashscopeApiKey = dashscopeApiKey;
     }
 
+    public String getDashscopeHttpBaseUrl() { return dashscopeHttpBaseUrl; }
+    public void setDashscopeHttpBaseUrl(String value) { dashscopeHttpBaseUrl = value; }
+
     public String getOpenrouterApiKey() {
         return openrouterApiKey;
     }
@@ -83,6 +92,17 @@ public class AppProperties {
     public int getMaxVideoDuration() {
         return maxVideoDuration;
     }
+
+    public long getMaxVideoBytes() { return maxVideoBytes; }
+    public void setMaxVideoBytes(long value) { maxVideoBytes = value; }
+    public long getMaxTaskBytes() { return maxTaskBytes; }
+    public void setMaxTaskBytes(long value) { maxTaskBytes = value; }
+    public long getMaxTempBytes() { return maxTempBytes; }
+    public void setMaxTempBytes(long value) { maxTempBytes = value; }
+    public long getMinFreeBytes() { return minFreeBytes; }
+    public void setMinFreeBytes(long value) { minFreeBytes = value; }
+    public String getMediaDownloadProxy() { return mediaDownloadProxy; }
+    public void setMediaDownloadProxy(String value) { mediaDownloadProxy = value; }
 
     public void setMaxVideoDuration(int maxVideoDuration) {
         this.maxVideoDuration = maxVideoDuration;

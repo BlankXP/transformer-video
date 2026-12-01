@@ -34,6 +34,7 @@ public final class VideoUrlValidator {
             throw new IllegalArgumentException("视频地址不能为空");
         }
         String url = raw.trim();
+        if (url.length() > 4096) throw new IllegalArgumentException("视频地址过长");
 
         if (SHORT_ID.matcher(url).matches()) {
             return "https://www.bilibili.com/video/" + url;
@@ -52,6 +53,9 @@ public final class VideoUrlValidator {
         }
 
         String host = uri.getHost();
+        if (uri.getUserInfo() != null || (uri.getPort() != -1 && uri.getPort() != 443)) {
+            throw new IllegalArgumentException("视频链接不能包含账户信息或自定义端口");
+        }
         if (host == null || !isAllowedHost(host)) {
             throw new IllegalArgumentException("不支持的站点：" + host + "，仅支持 B 站与 YouTube");
         }

@@ -23,7 +23,7 @@ public class AudioExtractor {
 
     public void extract(Path videoPath, Path outputPath) throws Exception {
         ProcessRunner.ProcessResult result = ProcessRunner.run(
-            List.of("ffmpeg", "-y",
+            List.of("ffmpeg", "-nostdin", "-y", "-protocol_whitelist", "file,pipe",
                 "-i", videoPath.toString(),
                 "-ar", "16000",
                 "-ac", "1",

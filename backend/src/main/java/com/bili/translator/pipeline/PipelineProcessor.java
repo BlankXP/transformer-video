@@ -3,6 +3,8 @@ package com.bili.translator.pipeline;
 import com.bili.translator.config.AppProperties;
 import com.bili.translator.model.*;
 import com.bili.translator.service.*;
+import com.bili.translator.util.VideoUrlValidator;
+import com.bili.translator.util.ProcessRunner;
 import com.bili.translator.websocket.ProgressWebSocketHandler;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -15,6 +17,10 @@ import org.springframework.stereotype.Service;
 
 import jakarta.annotation.PostConstruct;
 import java.io.BufferedWriter;
+import java.io.IOException;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -22,7 +28,6 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -32,16 +37,18 @@ public class PipelineProcessor {
     private static final Logger log = LoggerFactory.getLogger(PipelineProcessor.class);
     private static final String COMPLETED_STEPS_SEP = ",";
     private static final String META_FILE = "task_meta.json";
-    /** 任务键归一化用的正则：编译一次，避免每次提交都重新编译 */
-    private static final Pattern BV_PATTERN = Pattern.compile("(BV[a-zA-Z0-9]+)", Pattern.CASE_INSENSITIVE);
-    private static final Pattern AV_PATTERN = Pattern.compile("av(\\d+)", Pattern.CASE_INSENSITIVE);
+    private static final String META_BACKUP = "task_meta.json.bak";
+    private static final Pattern BILI_VIDEO = Pattern.compile("^/video/((?i:BV)[A-Za-z0-9]{10}|(?i:av)\\d+)/?$");
+    private static final Pattern YOUTUBE_ID = Pattern.compile("[A-Za-z0-9_-]{11}");
+    private static final List<String> PIPELINE_STEPS = List.of("downloading", "extracting_audio", "recognizing",
+            "translating", "generating_subtitle", "burning_subtitle");
 
     private final ConcurrentHashMap<String, TaskStatus> tasks = new ConcurrentHashMap<>();
     /** 任务键（URL + 是否翻译 + 目标语言）-> taskId，用于原子查重 */
     private final ConcurrentHashMap<String, String> taskKeyIndex = new ConcurrentHashMap<>();
     /** 正在执行的 taskId，删除时用于拒绝 */
     private final Set<String> runningTasks = ConcurrentHashMap.newKeySet();
-    private final Object createLock = new Object();
+    private final Object lifecycleLock = new Object();
     private final ObjectMapper objectMapper = new ObjectMapper()
             .setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
 
@@ -82,42 +89,91 @@ public class PipelineProcessor {
     }
 
     private void loadPersistedTasks() {
-        Path tempDir = Path.of(appProperties.getTempDir());
+        Path tempDir = Path.of(appProperties.getTempDir()).toAbsolutePath().normalize();
         if (!Files.exists(tempDir)) return;
 
         try (var dirs = Files.list(tempDir)) {
-            dirs.filter(Files::isDirectory).forEach(dir -> {
-                Path metaFile = dir.resolve(META_FILE);
-                if (Files.exists(metaFile)) {
+            dirs.filter(fileManager::isTaskDirectory).filter(dir -> !fileManager.deletionPending(dir)).forEach(dir -> {
+                Path metadata = dir.resolve(META_FILE);
+                TaskStatus status = readSnapshot(metadata);
+                boolean recovered = false;
+                if (status == null) {
+                    metadata = dir.resolve(META_BACKUP);
+                    status = readSnapshot(metadata);
+                    recovered = status != null;
+                }
+                if (status == null) return;
+                try {
+                    fileManager.adoptTaskDirectory(dir);
+                } catch (IOException e) {
+                    log.warn("无法登记历史任务目录: {}", dir.getFileName(), e);
+                    return;
+                }
+                if (status.getCreatedAt() <= 0) {
+                    long fallback = lastModifiedMillis(metadata);
+                    status.setCreatedAt(fallback > 0 ? fallback : System.currentTimeMillis());
+                }
+                boolean completed = "completed".equals(status.getStage()) || "no_speech".equals(status.getStage());
+                boolean interrupted = !completed && !"failed".equals(status.getStage()) && !"partial".equals(status.getStage());
+                boolean missingMedia = completed && hasMissingPublishedMedia(status.getResult(), dir);
+                if (interrupted || missingMedia) {
+                    status.setStage("failed");
+                    status.setMessage(missingMedia ? "任务产物缺失，请重试" : "服务重启，任务中断");
+                }
+                boolean repairedResult = !missingMedia && restoreLegacyPartialResult(status);
+                registerTask(status);
+                if (interrupted || missingMedia || recovered || repairedResult) {
                     try {
-                        String json = Files.readString(metaFile);
-                        TaskStatus status = objectMapper.readValue(json, TaskStatus.class);
-                        if (status != null && status.getTaskId() != null) {
-                            if (status.getCreatedAt() <= 0) {
-                                // 老版本元数据缺 createdAt：用文件修改时间兜底，否则
-                                // cleanupExpiredTasks 里的 createdAt > 0 过滤会让这条任务永不清理。
-                                // 用文件时间而不是当前时间，避免每次重启都给它续命一个保留周期。
-                                long fallback = lastModifiedMillis(metaFile);
-                                status.setCreatedAt(fallback > 0 ? fallback : System.currentTimeMillis());
-                            }
-                            if ("failed".equals(status.getStage())) {
-                                registerTask(status);
-                            } else if (!"completed".equals(status.getStage())) {
-                                status.setStage("failed");
-                                status.setMessage("服务重启，任务中断");
-                                registerTask(status);
-                                persistTask(status.getTaskId());
-                            } else {
-                                registerTask(status);
-                            }
-                        }
-                    } catch (Exception e) {
-                        log.warn("加载任务元数据失败: {}", dir.getFileName(), e);
+                        persistTask(status, !recovered);
+                    } catch (TaskStorageException e) {
+                        log.warn("恢复任务元数据后无法写回: {}", status.getTaskId(), e);
                     }
                 }
             });
         } catch (Exception e) {
             log.warn("扫描任务目录失败", e);
+        }
+    }
+
+    private boolean restoreLegacyPartialResult(TaskStatus status) {
+        TaskResult result = status.getResult();
+        if (!"completed".equals(status.getStage()) || result == null
+                || result.getSubtitles() == null || result.getSubtitles().isEmpty()) return false;
+        List<TaskIssue> issues = new ArrayList<>();
+        for (SubtitleEntry entry : result.getSubtitles()) {
+            if (entry != null && hasPath(entry.getSourceText()) && !hasPath(entry.getTranslatedText())) {
+                issues.add(TaskIssue.atStage("translating", "translation_incomplete", "第 " + entry.getIndex() + " 条暂无译文"));
+            }
+        }
+        Set<String> steps = result.getCompletedSteps() == null ? new HashSet<>()
+                : new HashSet<>(Arrays.asList(result.getCompletedSteps().split(COMPLETED_STEPS_SEP)));
+        if (!issues.isEmpty()) {
+            steps.removeAll(List.of("translating", "generating_subtitle", "burning_subtitle"));
+            result.setBurnedVideoPath(null);
+        } else if (hasPath(result.getSrtPath()) && !hasPath(result.getBurnedVideoPath())) {
+            issues.add(TaskIssue.atStage("burning_subtitle", "burn_failed", "字幕可下载，烧录可重试"));
+            steps.remove("burning_subtitle");
+        }
+        if (issues.isEmpty()) return false;
+        result.setIssues(List.copyOf(issues));
+        result.setCompletedSteps(String.join(COMPLETED_STEPS_SEP, steps));
+        status.setStage("partial");
+        status.setMessage("历史任务仍有未完成阶段，可重试");
+        return true;
+    }
+
+    private TaskStatus readSnapshot(Path metadata) {
+        if (!Files.isRegularFile(metadata, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return null;
+        try {
+            TaskStatus status = objectMapper.readValue(metadata.toFile(), TaskStatus.class);
+            if (status == null || !metadata.getParent().getFileName().toString().equals(status.getTaskId())
+                    || status.getStage() == null) {
+                throw new IOException("任务快照缺少有效的任务 ID 或阶段");
+            }
+            return status;
+        } catch (IOException e) {
+            log.warn("加载任务元数据失败: {}", metadata, e);
+            return null;
         }
     }
 
@@ -129,17 +185,47 @@ public class PipelineProcessor {
         }
     }
 
-    public void persistTask(String taskId) {
-        TaskStatus status = tasks.get(taskId);
-        if (status == null) return;
-
+    private void persistTask(TaskStatus status, boolean keepPrevious) {
+        Path pending = null;
+        Path backup = null;
         try {
-            Path taskDir = fileManager.getTaskDir(taskId);
-            Files.createDirectories(taskDir);
+            Path taskDir = fileManager.getTaskDir(status.getTaskId());
+            if (!Files.isDirectory(taskDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("任务目录不存在");
+            }
             Path metaFile = taskDir.resolve(META_FILE);
-            objectMapper.writeValue(metaFile.toFile(), status);
-        } catch (Exception e) {
-            log.warn("持久化任务元数据失败: {}", taskId, e);
+            pending = Files.createTempFile(taskDir, "task_meta-", ".tmp");
+            objectMapper.writeValue(pending.toFile(), status);
+            if (keepPrevious && Files.isRegularFile(metaFile)) {
+                backup = Files.createTempFile(taskDir, "task_backup-", ".tmp");
+                Files.copy(metaFile, backup, StandardCopyOption.REPLACE_EXISTING);
+                Files.move(backup, taskDir.resolve(META_BACKUP), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            }
+            Files.move(pending, metaFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | RuntimeException e) {
+            throw new TaskStorageException(e);
+        } finally {
+            deleteTemporarySnapshot(pending);
+            deleteTemporarySnapshot(backup);
+        }
+    }
+
+    private void deleteTemporarySnapshot(Path pending) {
+        if (pending == null) return;
+        try {
+            Files.deleteIfExists(pending);
+        } catch (IOException e) {
+            log.warn("清理临时任务快照失败: {}", pending, e);
+        }
+    }
+
+    public static class TaskStorageException extends RuntimeException {
+        public TaskStorageException(Throwable cause) {
+            this("任务状态保存失败，请检查存储或稍后重试", cause);
+        }
+
+        private TaskStorageException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 
@@ -151,7 +237,7 @@ public class PipelineProcessor {
         }
     }
 
-    public String createTask(ProcessRequest request) {
+    private TaskStatus createTask(ProcessRequest request) {
         String taskId = UUID.randomUUID().toString();
         TaskStatus status = new TaskStatus();
         status.setTaskId(taskId);
@@ -160,9 +246,14 @@ public class PipelineProcessor {
         status.setMessage("任务已创建");
         status.setRequest(request);
         status.setCreatedAt(System.currentTimeMillis());
+        try {
+            fileManager.initializeTaskDir(taskId);
+        } catch (IOException e) {
+            throw new TaskStorageException(e);
+        }
+        persistTask(status, false);
         registerTask(status);
-        persistTask(taskId);
-        return taskId;
+        return status;
     }
 
     /**
@@ -171,9 +262,9 @@ public class PipelineProcessor {
      * <p>任务键包含是否翻译与目标语言，避免「先仅下载、后请求翻译」或换目标语言时复用旧任务；
      * 查重与创建在同一把锁内完成，并发提交不会产生重复任务。
      */
-    public CreateResult createOrGetTask(ProcessRequest request) {
-        String key = buildTaskKey(request);
-        synchronized (createLock) {
+    public CreateResult submit(ProcessRequest request) {
+        synchronized (lifecycleLock) {
+            String key = buildTaskKey(request);
             if (key != null) {
                 String existingId = taskKeyIndex.get(key);
                 if (existingId != null) {
@@ -185,7 +276,9 @@ public class PipelineProcessor {
                     taskKeyIndex.remove(key, existingId);
                 }
             }
-            return new CreateResult(createTask(request), false);
+            TaskStatus status = createTask(request);
+            launch(status);
+            return new CreateResult(status.getTaskId(), false);
         }
     }
 
@@ -204,7 +297,7 @@ public class PipelineProcessor {
             return url + "|download|-";
         }
         String lang = request.getTargetLanguage();
-        return url + "|translate|" + (lang == null || lang.isBlank() ? "auto" : lang.toLowerCase());
+        return url + "|translate|" + (lang == null || lang.isBlank() ? "auto" : lang.strip().toLowerCase(Locale.ROOT));
     }
 
     public record CreateResult(String taskId, boolean alreadyExists) {
@@ -238,7 +331,8 @@ public class PipelineProcessor {
                 summary.taskId(), summary.stage(), summary.progress(), summary.message(),
                 summary.createdAt(), summary.url(), summary.targetLanguage(), summary.translateSubtitles(),
                 summary.hasVideo(), summary.hasBurnedVideo(), summary.hasSrt(), summary.hasRecognizedText(),
-                summary.duration(), subtitles);
+                summary.duration(), subtitles, result == null ? 0 : result.getSubtitleRevision(),
+                result == null ? List.of() : result.getIssues());
     }
 
     private static TaskSummary toSummary(TaskStatus status) {
@@ -283,28 +377,53 @@ public class PipelineProcessor {
         return null;
     }
 
-    /**
-     * 任务键归一化：BV/av 号直接提取编号，其它 URL 去掉协议、www 前缀、查询串与尾部斜杠。
-     *
-     * <p>包级静态：调用方不依赖实例状态，单测可直接覆盖。
-     */
     static String normalizeUrl(String url) {
         if (url == null || url.isBlank()) return "";
-
-        Matcher bvMatcher = BV_PATTERN.matcher(url);
-        if (bvMatcher.find()) {
-            return bvMatcher.group(1).toUpperCase();
+        URI uri;
+        try {
+            uri = URI.create(VideoUrlValidator.validateAndNormalize(url));
+        } catch (IllegalArgumentException e) {
+            return "";
         }
-
-        Matcher avMatcher = AV_PATTERN.matcher(url);
-        if (avMatcher.find()) {
-            return "AV" + avMatcher.group(1);
+        String host = uri.getHost().toLowerCase(Locale.ROOT);
+        String path = uri.getPath();
+        if ((host.equals("bilibili.com") || host.endsWith(".bilibili.com")) && uri.getPort() < 0) {
+            var match = BILI_VIDEO.matcher(path);
+            if (match.matches()) {
+                String id = match.group(1);
+                String page = queryValue(uri, "p");
+                String part = page == null ? "1" : page;
+                return "bilibili:" + id.substring(0, 2).toLowerCase(Locale.ROOT) + id.substring(2) + ":" + part;
+            }
         }
+        if (uri.getPort() < 0 && queryValue(uri, "list") == null) {
+            String id = null;
+            if (host.equals("youtu.be") && path.startsWith("/")) {
+                id = path.substring(1).replaceFirst("/$", "");
+            } else if (host.equals("youtube.com") || host.endsWith(".youtube.com")) {
+                if (path.equals("/watch")) {
+                    id = queryValue(uri, "v");
+                } else if (path.matches("/(shorts|live|embed)/[^/]+/?")) {
+                    id = path.split("/")[2];
+                }
+            }
+            if (id != null && YOUTUBE_ID.matcher(id).matches()) {
+                return "youtube:" + id;
+            }
+        }
+        return uri.toASCIIString().split("#", 2)[0];
+    }
 
-        String normalized = url.split("[?]")[0];
-        normalized = normalized.replaceAll("/+$", "");
-        normalized = normalized.replaceFirst("^https?://(www\\.)?", "");
-        return normalized;
+    private static String queryValue(URI uri, String name) {
+        String query = uri.getRawQuery();
+        if (query == null) return null;
+        for (String field : query.split("&")) {
+            String[] parts = field.split("=", 2);
+            if (URLDecoder.decode(parts[0], StandardCharsets.UTF_8).equals(name)) {
+                return parts.length == 2 ? URLDecoder.decode(parts[1], StandardCharsets.UTF_8) : "";
+            }
+        }
+        return null;
     }
 
     private void notifyProgress(String taskId, String stage, float progress, String message) {
@@ -320,10 +439,13 @@ public class PipelineProcessor {
 
     private Set<String> getCompletedSteps(String taskId) {
         TaskStatus status = tasks.get(taskId);
-        if (status == null || status.getResult() == null || status.getResult().getCompletedSteps() == null) {
+        if (status == null || status.getResult() == null) {
             return new HashSet<>();
         }
-        return new HashSet<>(Arrays.asList(status.getResult().getCompletedSteps().split(COMPLETED_STEPS_SEP)));
+        String steps = status.getResult().getCompletedSteps();
+        return steps == null || steps.isBlank()
+                ? new HashSet<>()
+                : new HashSet<>(Arrays.asList(steps.split(COMPLETED_STEPS_SEP)));
     }
 
     private void markStepCompleted(String taskId, String step) {
@@ -335,40 +457,54 @@ public class PipelineProcessor {
         Set<String> steps = getCompletedSteps(taskId);
         steps.add(step);
         status.getResult().setCompletedSteps(String.join(COMPLETED_STEPS_SEP, steps));
-        persistTask(taskId);
+        persistTask(status, true);
     }
 
-    /**
-     * 占用任务并提交异步执行。
-     *
-     * <p>先占位再提交：{@link #deleteTask(String)} 依赖 {@code runningTasks} 拒绝运行中任务，
-     * 这一步消除了「任务已创建、异步线程还没开始跑」这段窗口期被删除、随后流水线继续执行的竞态。
-     *
-     * <p>这里显式使用注入的 Executor 而不是 {@code @Async}：同类内部调用不会经过 Spring 代理，
-     * 标注 {@code @Async} 也不会异步执行。
-     *
-     * @throws IllegalStateException    任务已在执行中（并发重试）
-     * @throws TaskRejectedException    线程池队列已满，任务已回滚为可重试的 failed
-     */
-    public void launch(String taskId, ProcessRequest request) {
-        if (!runningTasks.add(taskId)) {
-            throw new IllegalStateException("任务已在执行中");
+    public boolean retry(String taskId) {
+        synchronized (lifecycleLock) {
+            TaskStatus status = tasks.get(taskId);
+            if (status == null) return false;
+            if (runningTasks.contains(taskId)) {
+                throw new IllegalStateException("任务已在执行中");
+            }
+            if (!Set.of("failed", "partial").contains(status.getStage()) || status.getRequest() == null) {
+                throw new IllegalArgumentException("只能重试保留了请求参数的失败任务");
+            }
+            status.setStage("downloading");
+            status.setProgress(0.0);
+            status.setMessage("正在重试任务...");
+            try {
+                persistTask(status, true);
+            } catch (TaskStorageException e) {
+                failTask(status, e.getMessage());
+                throw e;
+            }
+            launch(status);
+            return true;
         }
+    }
+
+    // 调用方持有 lifecycleLock，排队期间任务也属于在执行状态。
+    private void launch(TaskStatus status) {
+        String taskId = status.getTaskId();
+        runningTasks.add(taskId);
         try {
             taskExecutor.execute(() -> {
                 try {
-                    runPipeline(taskId, request);
+                    ProcessRunner.withinResourceBudget(() -> fileManager.checkDiskBudget(taskId),
+                            () -> runPipeline(taskId, status.getRequest()));
                 } finally {
-                    runningTasks.remove(taskId);
+                    synchronized (lifecycleLock) {
+                        runningTasks.remove(taskId);
+                    }
                 }
             });
         } catch (RuntimeException e) {
-            // 提交失败必须回滚占位，否则任务既跑不起来也删不掉
-            runningTasks.remove(taskId);
+            runningTasks.remove(taskId); // 持锁，状态回滚完成前不能重试或删除
             boolean rejected = e instanceof org.springframework.core.task.TaskRejectedException
                     || e instanceof RejectedExecutionException;
+            failTask(status, rejected ? "服务器繁忙，任务未能启动，请稍后重试" : "任务未能启动，请稍后重试");
             if (rejected) {
-                failTask(taskId, "服务器繁忙，任务未能启动，请稍后重试");
                 throw new TaskRejectedException("任务队列已满，请稍后重试", e);
             }
             throw e;
@@ -386,10 +522,13 @@ public class PipelineProcessor {
         }
     }
 
-    /** 提交失败时把任务置为可重试的 failed，避免停在 downloading 后无法自愈 */
-    private void failTask(String taskId, String message) {
-        notifyProgress(taskId, "failed", 0.0f, message);
-        persistTask(taskId);
+    private void failTask(TaskStatus status, String message) {
+        notifyProgress(status.getTaskId(), "failed", 0.0f, message);
+        try {
+            persistTask(status, true);
+        } catch (TaskStorageException e) {
+            log.error("保存失败状态失败: {}", status.getTaskId(), e);
+        }
     }
 
     /**
@@ -411,27 +550,25 @@ public class PipelineProcessor {
     }
 
     private void runPipeline(String taskId, ProcessRequest request) {
-        if (tasks.get(taskId) == null) {
-            log.info("任务在开始执行前已被删除，跳过: {}", taskId);
-            return;
-        }
-        Set<String> completed = getCompletedSteps(taskId);
-        Path taskDir = fileManager.createTaskDir(taskId);
-        Path videoPath = taskDir.resolve("video.mp4");
-        Path audioPath = taskDir.resolve("audio.wav");
-        Path recognizedTextPath = taskDir.resolve("recognized.txt");
-        Path recognizedJsonPath = taskDir.resolve("recognized.json");
-        Path srtPath = taskDir.resolve("subtitles.srt");
-        Path burnedVideoPath = taskDir.resolve("video_burned.mp4");
-
+        TaskStatus task = tasks.get(taskId);
         try {
+            Path taskDir = fileManager.createTaskDir(taskId);
+            fileManager.checkDiskBudget(taskId);
+            Path videoPath = taskDir.resolve("video.mp4");
+            Path audioPath = taskDir.resolve("audio.wav");
+            Path recognizedTextPath = taskDir.resolve("recognized.txt");
+            Path recognizedJsonPath = taskDir.resolve("recognized.json");
+            Set<String> completed = validateCheckpoints(task, taskDir);
+
             if (!completed.contains("downloading")) {
                 notifyProgress(taskId, "downloading", 0.0f, "开始下载视频");
+                if (Files.isRegularFile(videoPath) && Files.size(videoPath) == 0) Files.delete(videoPath);
                 Path downloadedPath = videoDownloader.download(request.getUrl(), taskDir,
                     (p, m) -> notifyProgress(taskId, "downloading", p * (request.isTranslateSubtitles() ? 0.25f : 0.95f), m));
                 if (!downloadedPath.equals(videoPath)) {
                     Files.move(downloadedPath, videoPath, StandardCopyOption.REPLACE_EXISTING);
                 }
+                if (!isNonemptyFile(videoPath)) throw new IOException("下载结果缺失或为空");
                 notifyProgress(taskId, "downloading", request.isTranslateSubtitles() ? 0.25f : 0.95f, "视频下载完成");
 
                 TaskStatus status = taskWithResult(taskId);
@@ -442,125 +579,250 @@ public class PipelineProcessor {
 
             if (!request.isTranslateSubtitles()) {
                 if (taskWithResult(taskId) == null) return;
-                notifyProgress(taskId, "completed", 1.0f, "视频下载完成");
-                persistTask(taskId);
+                finishTask(task, "completed", "视频下载完成");
                 return;
             }
 
             if (!completed.contains("extracting_audio")) {
                 notifyProgress(taskId, "extracting_audio", 0.25f, "开始提取音频");
+                try (var artifacts = Files.list(taskDir)) {
+                    for (Path cache : artifacts.filter(path -> path.getFileName().toString().matches("asr-0x.*\\.json")).toList()) {
+                        Files.deleteIfExists(cache);
+                    }
+                }
                 audioExtractor.extract(videoPath, audioPath);
                 notifyProgress(taskId, "extracting_audio", 0.30f, "音频提取完成");
 
                 TaskStatus status = taskWithResult(taskId);
                 if (status == null) return;
                 status.getResult().setAudioPath(audioPath.toString());
+                try {
+                    status.getResult().setDuration(audioExtractor.getDuration(audioPath));
+                } catch (FileManager.DiskBudgetExceeded | InterruptedException e) {
+                    throw e;
+                } catch (Exception e) {
+                    log.warn("获取音频时长失败: task={}, type={}", taskId, e.getClass().getSimpleName());
+                }
                 markStepCompleted(taskId, "extracting_audio");
             }
 
+            List<TaskIssue> issues = new ArrayList<>();
+            TaskResult result = task.getResult();
             List<SpeechRecognitionService.RecognizedItem> recognized = null;
 
             if (!completed.contains("recognizing")) {
                 notifyProgress(taskId, "recognizing", 0.30f, "开始语音识别");
-                recognized = speechRecognitionService.recognize(audioPath,
-                    (p, m) -> notifyProgress(taskId, "recognizing", 0.30f + p * 0.35f, m));
-                notifyProgress(taskId, "recognizing", 0.65f, "语音识别完成");
+                var report = speechRecognitionService.recognize(audioPath,
+                        (p, m) -> notifyProgress(taskId, "recognizing", 0.30f + p * 0.35f, m));
+                recognized = report.items();
+                issues.addAll(report.issues());
+                result.setIssues(List.copyOf(issues));
 
-                // 完整结果（含时间戳）落盘，供重试时恢复；纯文本仅用于前端下载
                 objectMapper.writeValue(recognizedJsonPath.toFile(), recognized);
                 try (BufferedWriter writer = Files.newBufferedWriter(recognizedTextPath)) {
-                    for (SpeechRecognitionService.RecognizedItem item : recognized) {
+                    for (var item : recognized) {
+                        if (item.getText() == null || item.getText().isBlank()) continue;
                         writer.write(item.getText());
                         writer.newLine();
                     }
                 }
-
-                TaskStatus status = taskWithResult(taskId);
-                if (status == null) return;
-                status.getResult().setRecognizedTextPath(recognizedTextPath.toString());
-                markStepCompleted(taskId, "recognizing");
+                fileManager.checkDiskBudget(taskId);
+                boolean hasSpeech = recognized.stream().anyMatch(item -> item.getText() != null && !item.getText().isBlank());
+                result.setRecognizedTextPath(hasSpeech ? recognizedTextPath.toString() : null);
+                if (issues.isEmpty()) markStepCompleted(taskId, "recognizing");
+                if (!hasSpeech) {
+                    finishTask(task, issues.isEmpty() ? "no_speech" : "partial",
+                            issues.isEmpty() ? "未识别到可用语音，原视频可下载" : "语音识别未完成，可重试缺失时段");
+                    return;
+                }
             }
 
             if (!completed.contains("translating")) {
-                if (recognized == null) {
-                    recognized = loadRecognizedItems(recognizedJsonPath, recognizedTextPath, audioPath);
-                }
+                if (recognized == null) recognized = loadRecognizedItems(recognizedJsonPath, recognizedTextPath, audioPath);
 
                 notifyProgress(taskId, "translating", 0.65f, "开始翻译字幕");
-                List<TranslatorService.TranslatedItem> translated =
-                    translatorService.translate(recognized, request.getTargetLanguage(),
+                var report = translatorService.translate(recognized, request.getTargetLanguage(), result.getSubtitles(),
                         (p, m) -> notifyProgress(taskId, "translating", 0.65f + p * 0.20f, m));
-                notifyProgress(taskId, "translating", 0.85f, "字幕翻译完成");
-
-                List<SubtitleEntry> subtitleEntries = new ArrayList<>();
-                for (int i = 0; i < translated.size(); i++) {
-                    TranslatorService.TranslatedItem item = translated.get(i);
+                issues.addAll(report.issues());
+                result.setIssues(List.copyOf(issues));
+                List<SubtitleEntry> entries = new ArrayList<>();
+                for (var item : report.items()) {
+                    if (item.getText() == null || item.getText().isBlank()) continue;
                     SubtitleEntry entry = new SubtitleEntry();
-                    entry.setIndex(i + 1);
+                    entry.setIndex(entries.size() + 1);
                     entry.setStartTime(SubtitleGenerator.secondsToSrtTime(item.getStartTime()));
                     entry.setEndTime(SubtitleGenerator.secondsToSrtTime(item.getEndTime()));
                     entry.setSourceText(item.getText());
                     entry.setTranslatedText(item.getTranslatedText());
-                    subtitleEntries.add(entry);
+                    entries.add(entry);
                 }
-
-                TaskStatus status = taskWithResult(taskId);
-                if (status == null) return;
-                status.getResult().setSubtitles(subtitleEntries);
-                markStepCompleted(taskId, "translating");
+                result.setSubtitles(List.copyOf(entries));
+                if (issues.isEmpty()) markStepCompleted(taskId, "translating");
             }
 
             if (!completed.contains("generating_subtitle")) {
-                TaskStatus status = taskWithResult(taskId);
-                if (status == null) return;
-                List<SubtitleEntry> subtitleEntries = status.getResult().getSubtitles();
-                if (subtitleEntries == null) {
-                    // 重试时若 translating 被标记完成但字幕未能持久化，空列表比 NPE 更安全
-                    subtitleEntries = new ArrayList<>();
+                var subtitles = result.getSubtitles();
+                if (subtitles == null || subtitles.isEmpty()) {
+                    finishTask(task, "no_speech", "未识别到可用语音，原视频可下载");
+                    return;
                 }
+                notifyProgress(taskId, "generating_subtitle", 0.85f, "生成字幕");
+                long revision = result.getSubtitleRevision() + 1;
+                Path srt = taskDir.resolve("subtitles-v" + revision + ".srt");
+                subtitleGenerator.generateSrt(subtitles, srt, true);
+                try {
+                    fileManager.checkDiskBudget(taskId);
+                } catch (FileManager.DiskBudgetExceeded e) {
+                    deleteTemporarySnapshot(srt);
+                    throw e;
+                }
+                String previous = result.getSrtPath();
+                result.setSubtitleRevision(revision);
+                result.setSrtPath(srt.toString());
+                persistTask(task, true);
+                removeOldArtifact(taskDir, previous, srt);
+                if (issues.isEmpty()) markStepCompleted(taskId, "generating_subtitle");
+            }
 
-                notifyProgress(taskId, "generating_subtitle", 0.85f, "开始生成字幕文件");
-                subtitleGenerator.generateSrt(subtitleEntries, srtPath, true);
-                notifyProgress(taskId, "generating_subtitle", 0.90f, "字幕文件生成完成");
-
-                status.getResult().setSrtPath(srtPath.toString());
-                markStepCompleted(taskId, "generating_subtitle");
+            if (!issues.isEmpty()) {
+                finishTask(task, "partial", "部分识别或翻译未完成，可重试缺失内容");
+                return;
             }
 
             if (!completed.contains("burning_subtitle")) {
-                TaskStatus status = taskWithResult(taskId);
-                if (status == null) return;
-
-                notifyProgress(taskId, "burning_subtitle", 0.90f, "开始烧录字幕到视频");
+                notifyProgress(taskId, "burning_subtitle", 0.90f, "烧录字幕");
+                Path srt = resolveTaskArtifact(taskDir, result.getSrtPath());
+                Path burned = taskDir.resolve("video_burned-v" + result.getSubtitleRevision() + ".mp4");
+                Path pending = Files.createTempFile(taskDir, "burn-", ".mp4");
                 try {
-                    subtitleBurner.burn(videoPath, srtPath, burnedVideoPath);
-                    notifyProgress(taskId, "burning_subtitle", 0.98f, "字幕烧录完成");
-                    status.getResult().setBurnedVideoPath(burnedVideoPath.toString());
+                    if (srt == null) throw new IOException("缺少字幕文件");
+                    subtitleBurner.burn(videoPath, srt, pending);
+                    if (!isNonemptyFile(pending)) throw new IOException("烧录产物缺失");
+                    Files.move(pending, burned, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                    result.setBurnedVideoPath(burned.toString());
+                    result.setIssues(List.of());
+                    markStepCompleted(taskId, "burning_subtitle");
+                } catch (InterruptedException | TaskStorageException e) {
+                    throw e;
                 } catch (Exception e) {
-                    log.warn("字幕烧录失败，跳过烧录步骤: {}", e.getMessage());
-                    notifyProgress(taskId, "burning_subtitle", 0.98f, "字幕烧录失败已跳过");
-                }
-                markStepCompleted(taskId, "burning_subtitle");
-            }
-
-            TaskStatus status = taskWithResult(taskId);
-            if (status != null && Files.exists(audioPath)) {
-                // 收尾取时长失败（ffprobe 报错 / 文件被占用）只影响时长展示，
-                // 不能把已经烧录成功的任务整体标成 failed
-                try {
-                    status.getResult().setDuration(audioExtractor.getDuration(audioPath));
-                } catch (Exception e) {
-                    log.warn("获取音频时长失败，时长降级为 0: taskId={}, reason={}", taskId, e.getMessage());
+                    log.warn("字幕烧录失败: task={}, type={}", taskId, e.getClass().getSimpleName());
+                    result.setIssues(List.of(TaskIssue.atStage("burning_subtitle", "burn_failed", "字幕可下载，烧录可重试")));
+                    finishTask(task, "partial", "字幕已生成，烧录未完成");
+                    return;
+                } finally {
+                    deleteTemporarySnapshot(pending);
                 }
             }
-            notifyProgress(taskId, "completed", 1.0f, "处理完成");
-            persistTask(taskId);
+            finishTask(task, "completed", "处理完成");
 
         } catch (Exception e) {
-            log.error("任务处理失败: {}", taskId, e);
-            notifyProgress(taskId, "failed", 0.0f, "处理失败: " + e.getMessage());
-            persistTask(taskId);
+            log.error("任务处理失败: task={}, stage={}, type={}", taskId, task.getStage(), e.getClass().getSimpleName());
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            String message = e instanceof TaskStorageException || e instanceof FileManager.DiskBudgetExceeded
+                    ? e.getMessage() : "任务在当前阶段处理失败，可稍后重试";
+            if (task.getResult() != null) {
+                task.getResult().setIssues(List.of(TaskIssue.atStage(task.getStage(), "stage_failed", message)));
+            }
+            failTask(task, message);
         }
+    }
+
+    private void finishTask(TaskStatus task, String stage, String message) {
+        TaskStatus completed = snapshot(task, task.getResult(), stage, message, 1.0);
+        persistTask(completed, true);
+        tasks.replace(task.getTaskId(), task, completed);
+        webSocketHandler.sendProgress(completed.getTaskId(), stage, 1.0, message);
+    }
+
+    private TaskStatus snapshot(TaskStatus original, TaskResult result, String stage, String message, double progress) {
+        TaskStatus status = new TaskStatus();
+        status.setTaskId(original.getTaskId());
+        status.setRequest(original.getRequest());
+        status.setResult(result);
+        status.setCreatedAt(original.getCreatedAt());
+        status.setStage(stage);
+        status.setProgress(progress);
+        status.setMessage(message);
+        return status;
+    }
+
+    private Path resolveTaskArtifact(Path directory, String value) {
+        if (!hasPath(value)) return null;
+        try {
+            Path path = Path.of(value).toAbsolutePath().normalize();
+            return directory.equals(path.getParent()) ? path : null;
+        } catch (java.nio.file.InvalidPathException e) {
+            return null;
+        }
+    }
+
+    private void removeOldArtifact(Path dir, String value, Path replacement) {
+        Path old = resolveTaskArtifact(dir, value);
+        if (old != null && !old.equals(replacement)) deleteTemporarySnapshot(old);
+    }
+
+    private boolean hasMissingPublishedMedia(TaskResult result, Path dir) {
+        return result == null
+                || !isNonemptyFile(dir.resolve("video.mp4"))
+                || hasPath(result.getSrtPath()) && !isNonemptyFile(resolveTaskArtifact(dir, result.getSrtPath()))
+                || hasPath(result.getRecognizedTextPath()) && !Files.isRegularFile(dir.resolve("recognized.txt"))
+                || hasPath(result.getBurnedVideoPath()) && !isNonemptyFile(resolveTaskArtifact(dir, result.getBurnedVideoPath()));
+    }
+
+    private Set<String> validateCheckpoints(TaskStatus task, Path taskDir) {
+        Set<String> recorded = getCompletedSteps(task.getTaskId());
+        if (recorded.isEmpty()) return recorded;
+
+        TaskResult result = task.getResult();
+        Set<String> valid = new LinkedHashSet<>();
+        for (String step : PIPELINE_STEPS) {
+            if (!recorded.contains(step) || !isCheckpointAvailable(step, result, taskDir)) break;
+            valid.add(step);
+        }
+        if (valid.equals(recorded)) return valid;
+
+        if (!valid.contains("downloading")) result.setVideoPath(null);
+        if (!valid.contains("extracting_audio")) result.setAudioPath(null);
+        if (!valid.contains("recognizing")) result.setRecognizedTextPath(null);
+        if (!valid.contains("translating")) result.setSubtitles(null);
+        if (!valid.contains("generating_subtitle")) result.setSrtPath(null);
+        if (!valid.contains("burning_subtitle")) result.setBurnedVideoPath(null);
+        result.setCompletedSteps(String.join(COMPLETED_STEPS_SEP, valid));
+        persistTask(task, true);
+        return valid;
+    }
+
+    private boolean isCheckpointAvailable(String step, TaskResult result, Path dir) {
+        return switch (step) {
+            case "downloading" -> isNonemptyFile(dir.resolve("video.mp4"));
+            case "extracting_audio" -> isNonemptyFile(dir.resolve("audio.wav"));
+            case "recognizing" -> Files.isRegularFile(dir.resolve("recognized.txt")) && hasRecognizedItems(dir.resolve("recognized.json"));
+            case "translating" -> result.getSubtitles() != null;
+            case "generating_subtitle" -> isNonemptyFile(resolveTaskArtifact(dir, result.getSrtPath()));
+            case "burning_subtitle" -> isNonemptyFile(resolveTaskArtifact(dir, result.getBurnedVideoPath()));
+            default -> throw new IllegalArgumentException("未知阶段 " + step);
+        };
+    }
+
+    private boolean isNonemptyFile(Path path) {
+        try {
+            return path != null && Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) && Files.size(path) > 0;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private boolean hasRecognizedItems(Path path) {
+        if (!Files.isRegularFile(path)) return false;
+        try {
+            return readRecognizedItems(path) != null;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private List<SpeechRecognitionService.RecognizedItem> readRecognizedItems(Path path) throws IOException {
+        return objectMapper.readValue(path.toFile(), new TypeReference<>() {});
     }
 
     /**
@@ -573,10 +835,8 @@ public class PipelineProcessor {
             Path recognizedJsonPath, Path recognizedTextPath, Path audioPath) {
         try {
             if (Files.exists(recognizedJsonPath)) {
-                List<SpeechRecognitionService.RecognizedItem> cached = objectMapper.readValue(
-                    recognizedJsonPath.toFile(),
-                    new TypeReference<List<SpeechRecognitionService.RecognizedItem>>() {});
-                if (cached != null && !cached.isEmpty()) {
+                List<SpeechRecognitionService.RecognizedItem> cached = readRecognizedItems(recognizedJsonPath);
+                if (cached != null) {
                     log.info("从 recognized.json 恢复识别结果: {} 条", cached.size());
                     return cached;
                 }
@@ -623,23 +883,46 @@ public class PipelineProcessor {
      * @return false 表示任务不存在或尚未产生结果
      * @throws IllegalStateException 字幕写盘失败
      */
-    public boolean updateSubtitles(String taskId, List<SubtitleEntry> subtitles) {
-        TaskStatus status = tasks.get(taskId);
-        if (status == null || status.getResult() == null) return false;
+    public boolean updateSubtitles(String taskId, long revision, List<SubtitleEntry> subtitles) {
+        synchronized (lifecycleLock) {
+            TaskStatus status = tasks.get(taskId);
+            if (status == null || status.getResult() == null || status.getResult().getSubtitles() == null) return false;
+            if (runningTasks.contains(taskId)) throw new IllegalStateException("任务运行期间无法修改字幕");
 
-        Path taskDir = fileManager.createTaskDir(taskId);
-        Path srtPath = taskDir.resolve("subtitles.srt");
-        try {
-            subtitleGenerator.generateSrt(subtitles, srtPath, true);
-        } catch (Exception e) {
-            log.error("字幕写盘失败: taskId={}, path={}", taskId, srtPath, e);
-            throw new IllegalStateException("字幕保存失败，请稍后重试", e);
+            TaskResult previous = status.getResult();
+            if (revision != previous.getSubtitleRevision()) throw new IllegalStateException("字幕已更新，请重新载入后再保存");
+            SubtitleGenerator.validateEdit(subtitles, previous.getDuration(), appProperties.getMaxVideoDuration());
+            TaskResult result = new TaskResult(previous);
+            Path dir = fileManager.getTaskDir(taskId);
+            long nextRevision = revision + 1;
+            Path srtPath = dir.resolve("subtitles-v" + nextRevision + ".srt");
+            Set<String> steps = getCompletedSteps(taskId);
+            steps.remove("burning_subtitle");
+            result.setCompletedSteps(String.join(COMPLETED_STEPS_SEP, steps));
+            result.setSubtitles(List.copyOf(subtitles));
+            result.setSubtitleRevision(nextRevision);
+            result.setSrtPath(srtPath.toString());
+            result.setBurnedVideoPath(null);
+            List<TaskIssue> issues = new ArrayList<>(previous.getIssues().stream()
+                    .filter(issue -> !"burning_subtitle".equals(issue.stage())).toList());
+            issues.add(TaskIssue.atStage("burning_subtitle", "burn_outdated", "字幕已修改，可重试烧录"));
+            result.setIssues(List.copyOf(issues));
+            TaskStatus updated = snapshot(status, result, "partial", "字幕已保存，视频待重新烧录", 1.0);
+            try {
+                fileManager.checkDiskBudget(taskId);
+                subtitleGenerator.generateSrt(subtitles, srtPath, true);
+                fileManager.checkDiskBudget(taskId);
+                persistTask(updated, true);
+            } catch (Exception e) {
+                deleteTemporarySnapshot(srtPath);
+                log.error("字幕写盘失败: task={}, type={}", taskId, e.getClass().getSimpleName());
+                throw new TaskStorageException("字幕保存失败，请稍后重试", e);
+            }
+            tasks.replace(taskId, status, updated);
+            removeOldArtifact(dir, previous.getSrtPath(), srtPath);
+            removeOldArtifact(dir, previous.getBurnedVideoPath(), null);
+            return true;
         }
-
-        status.getResult().setSubtitles(subtitles);
-        status.getResult().setSrtPath(srtPath.toString());
-        persistTask(taskId);
-        return true;
     }
 
     /**
@@ -648,37 +931,32 @@ public class PipelineProcessor {
      * @throws IllegalStateException 任务正在处理中，应先等待完成
      */
     public boolean deleteTask(String taskId) {
-        if (runningTasks.contains(taskId)) {
-            throw new IllegalStateException("任务正在处理中，请等待完成后再删除");
-        }
-
-        TaskStatus removed = tasks.remove(taskId);
-        if (removed == null) return false;
-
-        String key = buildTaskKey(removed.getRequest());
-        if (key != null) {
-            taskKeyIndex.remove(key, taskId);
-        }
-
-        try {
-            Path taskDir = fileManager.getTaskDir(taskId);
-            if (Files.exists(taskDir)) {
-                // try-with-resources 确保文件句柄释放，否则 Windows 下目录可能删不掉
-                try (Stream<Path> walk = Files.walk(taskDir)) {
-                    walk.sorted(Comparator.reverseOrder()).forEach(p -> {
-                        try {
-                            Files.deleteIfExists(p);
-                        } catch (Exception ignored) {
-                            // 文件被占用时跳过，交给下次清理
-                        }
-                    });
-                }
+        synchronized (lifecycleLock) {
+            if (runningTasks.contains(taskId)) {
+                throw new IllegalStateException("任务正在处理中，请等待完成后再删除");
             }
-        } catch (Exception e) {
-            log.warn("删除任务目录失败: {}", taskId, e);
-        }
 
-        return true;
+            TaskStatus removed = tasks.get(taskId);
+            if (removed == null) return false;
+
+            try {
+                fileManager.markForDeletion(taskId);
+            } catch (IOException e) {
+                throw new TaskStorageException("无法记录任务删除，请稍后重试", e);
+            }
+            tasks.remove(taskId);
+            String key = buildTaskKey(removed.getRequest());
+            if (key != null) {
+                taskKeyIndex.remove(key, taskId);
+            }
+            try {
+                fileManager.finishDeletion(fileManager.getTaskDir(taskId));
+            } catch (IOException e) {
+                log.warn("任务文件待重新清理: {}", taskId, e);
+                throw new TaskStorageException("任务已移出列表，剩余文件将重试清理", e);
+            }
+            return true;
+        }
     }
 
     /**
@@ -700,12 +978,16 @@ public class PipelineProcessor {
                 if (deleteTask(id)) {
                     log.info("已清理过期任务: {}", id);
                 }
+            } catch (TaskStorageException e) {
+                log.warn("任务清理待重试: {}", id, e);
             } catch (IllegalStateException e) {
                 log.debug("任务在清理时开始运行，跳过: {}", id);
             }
         }
 
         // 清理不属于任何任务的残留目录（服务中断等情况留下的）
-        fileManager.cleanupOrphanDirs(tasks.keySet(), retentionHours);
+        synchronized (lifecycleLock) {
+            fileManager.cleanupOrphanDirs(tasks.keySet(), retentionHours);
+        }
     }
 }

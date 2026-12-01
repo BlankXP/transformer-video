@@ -66,12 +66,16 @@ public class SubtitleController {
     }
 
     @PutMapping("/{taskId}")
-    public ResponseEntity<Map<String, String>> saveSubtitle(@PathVariable String taskId, @RequestBody List<SubtitleEntry> subtitles) {
+    public ResponseEntity<Map<String, String>> saveSubtitle(@PathVariable String taskId, @RequestBody SubtitleUpdate update) {
+        if (update.revision() == null) return ResponseEntity.badRequest().body(Map.of("error", "缺少字幕版本"));
         boolean success;
         try {
-            success = processor.updateSubtitles(taskId, subtitles);
+            success = processor.updateSubtitles(taskId, update.revision(), update.subtitles());
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         } catch (IllegalStateException e) {
-            // 任务存在但写盘失败：404 会误导前端以为任务没了，这里明确区分
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
+        } catch (PipelineProcessor.TaskStorageException e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .body(Map.of("error", e.getMessage()));
         }
@@ -80,4 +84,6 @@ public class SubtitleController {
         }
         return ResponseEntity.ok(Map.of("message", "字幕已保存"));
     }
+
+    public record SubtitleUpdate(Long revision, List<SubtitleEntry> subtitles) {}
 }

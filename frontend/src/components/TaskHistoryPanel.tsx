@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback } from "react";
-import { listTasks, retryTask, deleteTask } from "../api/client";
+import { AuthError, listTasks, retryTask, deleteTask } from "../api/client";
+import { createTaskRequests } from "../hooks/taskRequests";
 import type { TaskSummary, TaskStage } from "../types";
+import { isRetryableStage } from "../types";
 
 const STAGE_LABELS: Record<string, string> = {
   downloading: "下载视频",
@@ -10,6 +12,8 @@ const STAGE_LABELS: Record<string, string> = {
   generating_subtitle: "生成字幕",
   burning_subtitle: "烧录字幕",
   completed: "已完成",
+  partial: "部分完成",
+  no_speech: "无可用语音",
   failed: "失败",
 };
 
@@ -26,6 +30,8 @@ function formatTime(ts?: number): string {
 function getStageColor(stage: TaskStage | string): string {
   if (stage === "completed") return "text-green-600 bg-green-50";
   if (stage === "failed") return "text-red-600 bg-red-50";
+  if (stage === "partial") return "text-amber-800 bg-amber-50";
+  if (stage === "no_speech") return "text-gray-700 bg-gray-100";
   return "text-blue-600 bg-blue-50";
 }
 
@@ -35,7 +41,7 @@ interface Props {
   onRetry: (taskId: string) => void;
   onDelete: (taskId: string) => void;
   /** 操作失败原因冒泡到全局 toast，保留后端 409「任务正在处理中」等具体文案 */
-  onError: (message: string) => void;
+  onError: (error: unknown) => void;
 }
 
 function TaskHistoryPanel({ authenticated, onTaskSelect, onRetry, onDelete, onError }: Props) {
@@ -44,31 +50,39 @@ function TaskHistoryPanel({ authenticated, onTaskSelect, onRetry, onDelete, onEr
   const [error, setError] = useState<string | null>(null);
   const [retrying, setRetrying] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [requests] = useState(createTaskRequests);
+  const [actions] = useState(createTaskRequests);
 
   const fetchTasks = useCallback(async () => {
     if (!authenticated) return;
-    setLoading(true);
+    const signal = requests.begin();
     try {
-      const data = await listTasks();
+      const data = await listTasks(signal);
+      if (signal.aborted) return;
       setTasks(data);
       setError(null);
     } catch (e) {
+      if (signal.aborted) return;
+      if (e instanceof AuthError) onError(e);
       setError(e instanceof Error ? e.message : "任务列表加载失败");
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
-  }, [authenticated]);
+  }, [authenticated, onError, requests]);
 
   // 页面隐藏时暂停轮询，切回时立即补一次，避免后台标签页白白拉任务列表
   useEffect(() => {
-    fetchTasks();
+    if (!authenticated) return;
+    let stopped = false;
+    let timer: number;
 
-    const tick = () => {
+    const tick = async () => {
       if (document.visibilityState === "visible") {
-        fetchTasks();
+        await fetchTasks();
       }
+      if (!stopped) timer = window.setTimeout(tick, 10000);
     };
-    const interval = window.setInterval(tick, 10000);
+    timer = window.setTimeout(tick, 0);
 
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
@@ -78,19 +92,24 @@ function TaskHistoryPanel({ authenticated, onTaskSelect, onRetry, onDelete, onEr
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
-      window.clearInterval(interval);
+      stopped = true;
+      window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      requests.cancel();
+      actions.cancel();
     };
-  }, [fetchTasks]);
+  }, [authenticated, fetchTasks, requests, actions]);
 
   const handleRetry = async (taskId: string) => {
     setRetrying(taskId);
+    const signal = actions.begin();
     try {
-      await retryTask(taskId);
+      await retryTask(taskId, signal);
+      if (signal.aborted) return;
       onRetry(taskId);
       await fetchTasks();
     } catch (e: unknown) {
-      onError(e instanceof Error ? e.message : "重试失败");
+      if (!signal.aborted) onError(e);
     } finally {
       setRetrying(null);
     }
@@ -99,12 +118,14 @@ function TaskHistoryPanel({ authenticated, onTaskSelect, onRetry, onDelete, onEr
   const handleDelete = async (taskId: string) => {
     if (!confirm("确定删除该任务？删除后不可恢复。")) return;
     setDeleting(taskId);
+    const signal = actions.begin();
     try {
-      await deleteTask(taskId);
+      await deleteTask(taskId, signal);
+      if (signal.aborted) return;
       onDelete(taskId);
       await fetchTasks();
     } catch (e: unknown) {
-      onError(e instanceof Error ? e.message : "删除失败");
+      if (!signal.aborted) onError(e);
     } finally {
       setDeleting(null);
     }
@@ -117,7 +138,10 @@ function TaskHistoryPanel({ authenticated, onTaskSelect, onRetry, onDelete, onEr
       <div className="flex items-center justify-between mb-4">
         <h3 className="text-sm font-semibold text-gray-700">历史任务</h3>
         <button
-          onClick={fetchTasks}
+          onClick={() => {
+            setLoading(true);
+            void fetchTasks();
+          }}
           disabled={loading}
           className="text-xs text-blue-600 hover:text-blue-700 disabled:text-gray-400 transition"
         >
@@ -149,15 +173,15 @@ function TaskHistoryPanel({ authenticated, onTaskSelect, onRetry, onDelete, onEr
                 <p className="text-sm text-gray-700 truncate mt-1">
                   {task.url || task.task_id}
                 </p>
-                {task.stage === "failed" && task.message && (
+                {isRetryableStage(task.stage) && task.message && (
                   <p className="text-xs text-red-500 truncate mt-0.5">{task.message}</p>
                 )}
               </div>
               <div className="flex items-center gap-2 ml-3">
-                {task.stage === "failed" && (
+                {isRetryableStage(task.stage) && (
                   <button
                     onClick={() => handleRetry(task.task_id)}
-                    disabled={retrying === task.task_id}
+                    disabled={retrying !== null || deleting !== null}
                     className="text-xs px-3 py-1.5 bg-orange-500 text-white rounded-lg hover:bg-orange-600 disabled:bg-gray-300 transition whitespace-nowrap"
                   >
                     {retrying === task.task_id ? "重试中..." : "重试"}
@@ -165,7 +189,7 @@ function TaskHistoryPanel({ authenticated, onTaskSelect, onRetry, onDelete, onEr
                 )}
                 <button
                   onClick={() => handleDelete(task.task_id)}
-                  disabled={deleting === task.task_id}
+                  disabled={retrying !== null || deleting !== null}
                   className="text-xs px-3 py-1.5 bg-gray-200 text-gray-600 rounded-lg hover:bg-red-500 hover:text-white disabled:bg-gray-300 transition whitespace-nowrap"
                 >
                   {deleting === task.task_id ? "删除中..." : "删除"}

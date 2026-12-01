@@ -1,16 +1,29 @@
 server:
   port: 8000
+  forward-headers-strategy: ${FORWARD_HEADERS_STRATEGY:none}
 
 spring:
   jackson:
     property-naming-strategy: SNAKE_CASE
 
+management:
+  endpoints.web.exposure.include: health
+  endpoint.health:
+    probes.enabled: true
+    show-details: never
+
 app:
   dashscope-api-key: ${DASHSCOPE_API_KEY:}
+  dashscope-http-base-url: ${DASHSCOPE_HTTP_BASE_URL:https://dashscope.aliyuncs.com/api/v1}
   openrouter-api-key: ${OPENROUTER_API_KEY:}
   openrouter-model: ${OPENROUTER_MODEL:nvidia/nemotron-3-ultra-550b-a55b:free}
   temp-dir: ${TEMP_DIR:./temp}
   max-video-duration: ${MAX_VIDEO_DURATION:3600}
+  max-video-bytes: ${MAX_VIDEO_BYTES:1073741824}
+  max-task-bytes: ${MAX_TASK_BYTES:3221225472}
+  max-temp-bytes: ${MAX_TEMP_BYTES:21474836480}
+  min-free-bytes: ${MIN_FREE_BYTES:536870912}
+  media-download-proxy: ${MEDIA_DOWNLOAD_PROXY:}
   audio-segment-duration: ${AUDIO_SEGMENT_DURATION:300}
   asr-model: ${ASR_MODEL:paraformer-realtime-v2}
   # 每次推 3200 字节≈0.1s 音频，100ms 就是 1:1 实时（长视频最大瓶颈）；20ms≈5 倍速，0=尽快推完

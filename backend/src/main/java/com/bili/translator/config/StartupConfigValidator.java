@@ -35,6 +35,14 @@ public class StartupConfigValidator {
 
     @PostConstruct
     public void validate() {
+        if (appProperties.getMaxVideoDuration() < 1 || appProperties.getMaxVideoDuration() > 14400
+                || appProperties.getAudioSegmentDuration() < 10 || appProperties.getAudioSegmentDuration() > 300
+                || appProperties.getMaxVideoBytes() <= 0
+                || appProperties.getMaxTaskBytes() < appProperties.getMaxVideoBytes()
+                || appProperties.getMaxTempBytes() < appProperties.getMaxTaskBytes()
+                || appProperties.getMinFreeBytes() < 0) {
+            throw new IllegalStateException("无效的媒体时长、分段或磁盘配额配置");
+        }
         String password = appProperties.getAuthPassword();
         if (password == null || password.isBlank()) {
             throw new IllegalStateException(

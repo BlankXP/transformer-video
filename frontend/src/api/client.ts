@@ -1,12 +1,25 @@
 import type { ProcessRequest, TaskDetail, TaskSummary, SubtitleEntry } from '../types';
 
-// 默认留空表示同源：生产由 nginx 把 /api 与 /ws 转发到后端，开发由 vite proxy 兜住。
+// 默认留空表示同源，开发期经 Vite 代理访问后端。
 // 仅在前端与后端分离部署（不同域名）时才需要设置 VITE_API_BASE_URL（构建期生效）。
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? '';
 
 export { API_BASE_URL };
 
 const TOKEN_KEY = 'bili_translator_token';
+const SESSION_CHANGED = 'translator-session-changed';
+
+export function subscribeToSession(listener: () => void) {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key === TOKEN_KEY) listener();
+  };
+  window.addEventListener(SESSION_CHANGED, listener);
+  window.addEventListener('storage', onStorage);
+  return () => {
+    window.removeEventListener(SESSION_CHANGED, listener);
+    window.removeEventListener('storage', onStorage);
+  };
+}
 
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -14,10 +27,14 @@ export function getToken(): string | null {
 
 export function setToken(token: string): void {
   localStorage.setItem(TOKEN_KEY, token);
+  window.dispatchEvent(new Event(SESSION_CHANGED));
 }
 
 export function removeToken(): void {
-  localStorage.removeItem(TOKEN_KEY);
+  if (getToken() !== null) {
+    localStorage.removeItem(TOKEN_KEY);
+    window.dispatchEvent(new Event(SESSION_CHANGED));
+  }
 }
 
 /** 登录态失效，调用方应引导用户重新登录 */
@@ -44,31 +61,36 @@ interface RequestOptions {
   auth?: boolean;
   /** 登录接口专用：401 时直接使用后端返回的错误文案 */
   isLogin?: boolean;
+  signal?: AbortSignal;
 }
 
 /**
  * 统一请求入口：所有非 2xx 都抛错，避免调用方把失败当成功。
  */
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = 'GET', body, auth = true, isLogin = false } = options;
+  const { method = 'GET', body, auth = true, isLogin = false, signal } = options;
+  const headers = auth ? authHeaders() : { 'Content-Type': 'application/json' };
 
   let response: Response;
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
       method,
-      headers: auth ? authHeaders() : { 'Content-Type': 'application/json' },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
     });
   } catch {
+    signal?.throwIfAborted();
     throw new Error('无法连接到服务器，请检查网络后重试');
   }
 
+  signal?.throwIfAborted();
   if (response.status === 401) {
     if (isLogin) {
       const data = await response.json().catch(() => ({}));
       throw new Error((data as { error?: string }).error || '用户名或密码错误');
     }
-    removeToken();
+    if (headers.Authorization === `Bearer ${getToken()}`) removeToken();
     throw new AuthError('登录已过期，请重新登录');
   }
 
@@ -94,27 +116,41 @@ export function login(username: string, password: string): Promise<{ token: stri
   });
 }
 
-export function submitTask(payload: ProcessRequest): Promise<{ task_id: string; already_exists?: boolean }> {
+export function submitTask(payload: ProcessRequest, signal?: AbortSignal): Promise<{ task_id: string; already_exists?: boolean }> {
   return request<{ task_id: string; already_exists?: boolean }>('/api/video/process', {
     method: 'POST',
     body: payload,
+    signal,
   });
 }
 
-export function listTasks(): Promise<TaskSummary[]> {
-  return request<TaskSummary[]>('/api/video/tasks');
+export function listTasks(signal?: AbortSignal): Promise<TaskSummary[]> {
+  return request<TaskSummary[]>('/api/video/tasks', { signal });
 }
 
-export function retryTask(taskId: string): Promise<{ task_id: string }> {
-  return request<{ task_id: string }>(`/api/video/${taskId}/retry`, { method: 'POST' });
+export function retryTask(taskId: string, signal?: AbortSignal): Promise<{ task_id: string }> {
+  return request<{ task_id: string }>(`/api/video/${taskId}/retry`, { method: 'POST', signal });
 }
 
-export function deleteTask(taskId: string): Promise<void> {
-  return request<void>(`/api/video/${taskId}`, { method: 'DELETE' });
+export function deleteTask(taskId: string, signal?: AbortSignal): Promise<void> {
+  return request<void>(`/api/video/${taskId}`, { method: 'DELETE', signal });
 }
 
-export function getTaskStatus(taskId: string): Promise<TaskDetail> {
-  return request<TaskDetail>(`/api/video/${taskId}/status`);
+export function getTaskStatus(taskId: string, signal?: AbortSignal): Promise<TaskDetail> {
+  return request<TaskDetail>(`/api/video/${taskId}/status`, { signal });
+}
+
+export function issueTaskAccess(taskId: string, purpose: "preview" | "progress", signal?: AbortSignal) {
+  return request<{ ticket: string; expires_in: number }>(
+    `/api/video/${taskId}/access/${purpose}`, { method: "POST", signal },
+  );
+}
+
+export function websocketUrl(taskId: string, ticket: string) {
+  const url = new URL(`${API_BASE_URL}/ws/${taskId}`, window.location.href);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.searchParams.set("ticket", ticket);
+  return url.toString();
 }
 
 export type DownloadKind = 'srt' | 'txt' | 'burned' | 'video';
@@ -139,9 +175,10 @@ export async function downloadFile(taskId: string, kind: DownloadKind, filename:
   link.remove();
 }
 
-export function saveSubtitle(taskId: string, subtitles: SubtitleEntry[]): Promise<{ message: string }> {
+export function saveSubtitle(taskId: string, revision: number, subtitles: SubtitleEntry[], signal?: AbortSignal): Promise<{ message: string }> {
   return request<{ message: string }>(`/api/subtitle/${taskId}`, {
     method: 'PUT',
-    body: subtitles,
+    body: { revision, subtitles },
+    signal,
   });
 }

@@ -1,4 +1,5 @@
 import type { TaskStage } from "../types";
+import { isTerminalStage } from "../types";
 
 interface Props {
   stage: TaskStage | null;
@@ -27,6 +28,7 @@ function ProgressPanel({ stage, progress, message }: Props) {
   const stageIndex = STAGES.findIndex((s) => s.key === stage);
   const isCompleted = stage === "completed";
   const isFailed = stage === "failed";
+  const terminal = isTerminalStage(stage);
 
   return (
     <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 space-y-3">
@@ -47,7 +49,7 @@ function ProgressPanel({ stage, progress, message }: Props) {
           </div>
         );
       })}
-      {!isCompleted && !isFailed && (
+      {!terminal && (
         <div className="mt-3">
           <div className="w-full bg-gray-200 rounded-full h-2">
             <div
@@ -58,8 +60,11 @@ function ProgressPanel({ stage, progress, message }: Props) {
           <p className="text-xs text-gray-500 mt-1">{message}</p>
         </div>
       )}
-      {isCompleted && <p className="text-green-600 text-sm font-medium">✅ 处理完成！</p>}
-      {isFailed && <p className="text-red-600 text-sm font-medium">❌ 处理失败</p>}
+      {terminal && (
+        <p className={isFailed ? "text-red-600 text-sm" : stage === "partial" ? "text-amber-700 text-sm" : "text-green-700 text-sm"} role="status">
+          {message || (isFailed ? "处理失败" : "处理完成")}
+        </p>
+      )}
     </div>
   );
 }

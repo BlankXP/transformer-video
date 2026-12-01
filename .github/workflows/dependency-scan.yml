@@ -1,0 +1,37 @@
+name: Dependency and image scan
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  schedule:
+    - cron: '28 4 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Audit frontend lockfile
+        run: npm audit --audit-level=high
+        working-directory: frontend
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build and test runtime image
+        run: docker build --file backend/Dockerfile --tag bili-translator:scan .
+      - name: Scan runtime image and packaged Java dependencies
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: bili-translator:scan
+          output-format: table
+          severity-cutoff: high
+          fail-build: true

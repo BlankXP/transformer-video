@@ -1,11 +1,13 @@
 package com.bili.translator.controller;
 
+import com.bili.translator.config.JwtAuthFilter;
 import com.bili.translator.model.ProcessRequest;
 import com.bili.translator.model.TaskDetail;
 import com.bili.translator.model.TaskResult;
 import com.bili.translator.model.TaskStatus;
 import com.bili.translator.model.TaskSummary;
 import com.bili.translator.pipeline.PipelineProcessor;
+import com.bili.translator.service.TaskAccessService;
 import com.bili.translator.util.ByteRange;
 import com.bili.translator.util.VideoUrlValidator;
 import jakarta.servlet.http.HttpServletRequest;
@@ -34,13 +36,18 @@ public class VideoController {
     private static final Logger log = LoggerFactory.getLogger(VideoController.class);
 
     private final PipelineProcessor processor;
+    private final TaskAccessService taskAccess;
 
-    public VideoController(PipelineProcessor processor) {
+    public VideoController(PipelineProcessor processor, TaskAccessService taskAccess) {
         this.processor = processor;
+        this.taskAccess = taskAccess;
     }
 
     @PostMapping("/process")
     public ResponseEntity<?> processVideo(@RequestBody ProcessRequest request) {
+        if (request.getTargetLanguage() != null && request.getTargetLanguage().length() > 100) {
+            return ResponseEntity.badRequest().body(Map.of("error", "目标语言过长", "code", "invalid_target_language"));
+        }
         String normalizedUrl;
         try {
             normalizedUrl = VideoUrlValidator.validateAndNormalize(request.getUrl());
@@ -49,17 +56,15 @@ public class VideoController {
         }
         request.setUrl(normalizedUrl);
 
-        PipelineProcessor.CreateResult created = processor.createOrGetTask(request);
-        if (created.alreadyExists()) {
-            return ResponseEntity.ok(Map.of("task_id", created.taskId(), "already_exists", true));
-        }
-
+        PipelineProcessor.CreateResult created;
         try {
-            processor.launch(created.taskId(), request);
-        } catch (PipelineProcessor.TaskRejectedException e) {
-            // 任务已落库并回滚为 failed，前端可稍后重试，不会卡在 downloading
+            created = processor.submit(request);
+        } catch (PipelineProcessor.TaskRejectedException | PipelineProcessor.TaskStorageException e) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(Map.of("error", e.getMessage()));
+        }
+        if (created.alreadyExists()) {
+            return ResponseEntity.ok(Map.of("task_id", created.taskId(), "already_exists", true));
         }
         return ResponseEntity.ok(Map.of("task_id", created.taskId()));
     }
@@ -84,31 +89,13 @@ public class VideoController {
 
     @PostMapping("/{taskId}/retry")
     public ResponseEntity<?> retryTask(@PathVariable String taskId) {
-        TaskStatus status = processor.getTaskStatus(taskId);
-        if (status == null) {
-            return ResponseEntity.notFound().build();
-        }
-
-        if (!"failed".equals(status.getStage())) {
-            return ResponseEntity.status(400).body(Map.of("error", "只能重试失败的任务"));
-        }
-
-        ProcessRequest request = status.getRequest();
-        if (request == null) {
-            return ResponseEntity.status(400).body(Map.of("error", "任务请求参数缺失，无法重试"));
-        }
-
-        status.setStage("downloading");
-        status.setProgress(0.0);
-        status.setMessage("正在重试任务...");
-        processor.persistTask(taskId);
-
         try {
-            processor.launch(taskId, request);
+            if (!processor.retry(taskId)) return ResponseEntity.notFound().build();
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         } catch (IllegalStateException e) {
-            // 并发重试：另一个请求已经占用了该任务
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
-        } catch (PipelineProcessor.TaskRejectedException e) {
+        } catch (PipelineProcessor.TaskRejectedException | PipelineProcessor.TaskStorageException e) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(Map.of("error", e.getMessage()));
         }
@@ -132,22 +119,52 @@ public class VideoController {
             deleted = processor.deleteTask(taskId);
         } catch (IllegalStateException e) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
+        } catch (PipelineProcessor.TaskStorageException e) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of("error", e.getMessage()));
         }
         if (!deleted) {
             return ResponseEntity.notFound().build();
         }
+        taskAccess.revoke(taskId);
         return ResponseEntity.ok(Map.of("message", "任务已删除"));
     }
 
+    @PostMapping("/{taskId}/access/{purpose}")
+    public ResponseEntity<?> issueAccess(@PathVariable String taskId, @PathVariable String purpose) {
+        TaskAccessService.Purpose scope = switch (purpose) {
+            case "preview" -> TaskAccessService.Purpose.PREVIEW;
+            case "progress" -> TaskAccessService.Purpose.PROGRESS;
+            default -> null;
+        };
+        if (scope == null) return ResponseEntity.badRequest().body(Map.of("error", "无效的票据用途"));
+        TaskStatus status = processor.getTaskStatus(taskId);
+        if (status == null || scope == TaskAccessService.Purpose.PREVIEW
+                && (status.getResult() == null || status.getResult().getVideoPath() == null)) {
+            return ResponseEntity.notFound().build();
+        }
+        TaskAccessService.Ticket ticket = taskAccess.issue(taskId, scope);
+        if (ticket == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("error", "服务器繁忙，请稍后获取媒体票据"));
+        }
+        return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .body(Map.of("ticket", ticket.id(), "expires_in", ticket.expiresIn()));
+    }
+
     @GetMapping("/{taskId}/stream")
-    public ResponseEntity<StreamingResponseBody> streamVideo(@PathVariable String taskId, HttpServletRequest request) {
+    public ResponseEntity<StreamingResponseBody> streamVideo(@PathVariable String taskId, HttpServletRequest request,
+                                                             @RequestParam(required = false) String ticket) {
+        if (!Boolean.TRUE.equals(request.getAttribute(JwtAuthFilter.AUTHENTICATED))
+                && !taskAccess.permits(ticket, taskId, TaskAccessService.Purpose.PREVIEW)) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).header(HttpHeaders.CACHE_CONTROL, "no-store").build();
+        }
         TaskResult result = processor.getTaskResult(taskId);
         if (result == null || result.getVideoPath() == null) {
             return ResponseEntity.notFound().build();
         }
 
         Path videoPath = Path.of(result.getVideoPath());
-        if (!Files.exists(videoPath)) {
+        if (!Files.isRegularFile(videoPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             return ResponseEntity.notFound().build();
         }
 
@@ -159,61 +176,49 @@ public class VideoController {
         }
 
         ByteRange range = ByteRange.parse(request.getHeader("Range"), fileSize);
-
-        if (range != null) {
-            if (!range.satisfiable()) {
-                return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                        .header(HttpHeaders.CONTENT_RANGE, "bytes */" + fileSize)
-                        .build();
-            }
-
-            long start = range.start();
-            long contentLength = range.length();
-
-            StreamingResponseBody body = outputStream -> {
-                try (RandomAccessFile raf = new RandomAccessFile(videoPath.toFile(), "r")) {
-                    raf.seek(start);
-                    byte[] buffer = new byte[8192];
-                    long remaining = contentLength;
-                    while (remaining > 0) {
-                        int toRead = (int) Math.min(buffer.length, remaining);
-                        int read = raf.read(buffer, 0, toRead);
-                        if (read == -1) break;
-                        outputStream.write(buffer, 0, read);
-                        remaining -= read;
-                    }
-                    outputStream.flush();
-                } catch (IOException e) {
-                    log.debug("视频流写入中断 (客户端断开): {}", e.getMessage());
-                }
-            };
-
-            return ResponseEntity.status(HttpStatus.PARTIAL_CONTENT)
-                    .header(HttpHeaders.CONTENT_TYPE, "video/mp4")
-                    .header(HttpHeaders.CONTENT_LENGTH, String.valueOf(contentLength))
-                    .header(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + range.end() + "/" + fileSize)
-                    .header(HttpHeaders.ACCEPT_RANGES, "bytes")
-                    .body(body);
+        if (range != null && !range.satisfiable()) {
+            return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    .header(HttpHeaders.CONTENT_RANGE, "bytes */" + fileSize)
+                    .build();
         }
+        long start = range == null ? 0 : range.start();
+        long length = range == null ? fileSize : range.length();
+        var response = ResponseEntity.status(range == null ? HttpStatus.OK : HttpStatus.PARTIAL_CONTENT)
+                .header(HttpHeaders.CACHE_CONTROL, "private, no-store")
+                .contentType(MediaType.valueOf("video/mp4"))
+                .contentLength(length)
+                .header(HttpHeaders.ACCEPT_RANGES, "bytes");
+        if (range != null) response.header(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + range.end() + "/" + fileSize);
+        return response.body(videoBody(taskId, videoPath, start, length));
+    }
 
-        StreamingResponseBody body = outputStream -> {
-            try (RandomAccessFile raf = new RandomAccessFile(videoPath.toFile(), "r")) {
-                byte[] buffer = new byte[8192];
-                int read;
-                while ((read = raf.read(buffer)) != -1) {
-                    outputStream.write(buffer, 0, read);
+    private StreamingResponseBody videoBody(String taskId, Path path, long start, long length) {
+        return destination -> {
+            try (RandomAccessFile input = new RandomAccessFile(path.toFile(), "r")) {
+                byte[] buffer = new byte[64 * 1024];
+                input.seek(start);
+                long remaining = length;
+                while (remaining > 0) {
+                    int count = input.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                    if (count < 0) throw new java.io.EOFException("视频产物在读取期间变短");
+                    try {
+                        destination.write(buffer, 0, count);
+                    } catch (IOException e) {
+                        log.debug("媒体连接写入中断: task={}, type={}", taskId, e.getClass().getSimpleName());
+                        return;
+                    }
+                    remaining -= count;
                 }
-                outputStream.flush();
+                try {
+                    destination.flush();
+                } catch (IOException e) {
+                    log.debug("媒体连接写入中断: task={}, type={}", taskId, e.getClass().getSimpleName());
+                }
             } catch (IOException e) {
-                log.debug("视频流写入中断 (客户端断开): {}", e.getMessage());
+                log.warn("读取媒体文件失败: task={}, type={}", taskId, e.getClass().getSimpleName());
+                throw e;
             }
         };
-
-        return ResponseEntity.ok()
-                .header(HttpHeaders.CONTENT_TYPE, "video/mp4")
-                .header(HttpHeaders.CONTENT_LENGTH, String.valueOf(fileSize))
-                .header(HttpHeaders.ACCEPT_RANGES, "bytes")
-                .body(body);
     }
 
     /**
@@ -230,7 +235,7 @@ public class VideoController {
         }
 
         Path videoPath = Path.of(result.getVideoPath());
-        if (!Files.exists(videoPath)) {
+        if (!Files.isRegularFile(videoPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             return ResponseEntity.notFound().build();
         }
 
@@ -249,7 +254,7 @@ public class VideoController {
         }
 
         Path videoPath = Path.of(result.getBurnedVideoPath());
-        if (!Files.exists(videoPath)) {
+        if (!Files.isRegularFile(videoPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             return ResponseEntity.notFound().build();
         }
 

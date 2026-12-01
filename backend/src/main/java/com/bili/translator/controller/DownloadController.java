@@ -93,8 +93,9 @@ public class DownloadController {
             return ResponseEntity.notFound().build();
         }
 
-        String ticket = tickets.issue(path, filename, contentType);
-        return ResponseEntity.ok(Map.of("ticket", ticket, "expires_in", tickets.ttlSeconds()));
+        String ticket = tickets.issue(request.taskId(), kind, path, filename, contentType);
+        return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .body(Map.of("ticket", ticket, "expires_in", tickets.ttlSeconds()));
     }
 
     /**
@@ -110,12 +111,22 @@ public class DownloadController {
             return ResponseEntity.status(HttpStatus.GONE).build();
         }
 
-        Path path = Path.of(target.path());
-        if (!Files.exists(path)) {
+        TaskResult result = processor.getTaskResult(target.taskId());
+        String current = result == null ? null : switch (target.kind()) {
+            case "video" -> result.getVideoPath();
+            case "burned" -> result.getBurnedVideoPath();
+            case "srt" -> result.getSrtPath();
+            case "txt" -> result.getRecognizedTextPath();
+            default -> null;
+        };
+        if (!target.path().equals(current)) return ResponseEntity.status(HttpStatus.GONE).build();
+        Path path = Path.of(current);
+        if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             return ResponseEntity.notFound().build();
         }
 
         return ResponseEntity.ok()
+                .header(HttpHeaders.CACHE_CONTROL, "private, no-store")
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + target.filename() + "\"")
                 .contentType(MediaType.parseMediaType(target.contentType()))
                 .body(new FileSystemResource(path));

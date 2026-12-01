@@ -4,15 +4,18 @@ services:
       # 前端已合并进后端：构建上下文为仓库根目录，镜像内先构建前端再打进 jar
       context: .
       dockerfile: backend/Dockerfile
-    # 单容器同时提供页面、API 与 WebSocket，直接对外暴露 80
+    # 公网入口由同主机的 HTTPS 反向代理提供
     ports:
-      - "80:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./backend/temp:/app/temp
+    user: "${APP_UID:-10001}:${APP_GID:-10001}"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     env_file:
       - ./backend/.env
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8000' || exit 1"]
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "3", "http://127.0.0.1:8000/actuator/health/readiness"]
       interval: 10s
       timeout: 5s
       retries: 12
