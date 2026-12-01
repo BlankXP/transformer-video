@@ -15,7 +15,13 @@ COPY --from=frontend /fe/dist ./src/main/resources/static
 RUN mvn package -B
 
 FROM eclipse-temurin:17.0.20.1_1-jre-noble@sha256:e13d2fc95a199cda333a2d8ce67a48727029dda50782bb8ecaced710932ac920
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Use the Azure Ubuntu archive for amd64 and HTTPS for all Ubuntu sources.
+RUN sed -E -i \
+    -e 's#^URIs: https?://(archive|security)\.ubuntu\.com/#URIs: https://azure.archive.ubuntu.com/#' \
+    -e 's#^URIs: http://#URIs: https://#' \
+    /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=15 update --error-on=any \
+    && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
     ffmpeg=7:6.1.1-3ubuntu5 fonts-noto-cjk python3 curl libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 ADD --checksum=sha256:e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256 \
