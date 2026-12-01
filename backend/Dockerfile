@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM node:22.22-slim@sha256:e21fc383b50d5347dc7a9f1cae45b8f4e2f0d39f7ade28e4eef7d2934522b752 AS frontend
+FROM node:22.23.5-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS frontend
 WORKDIR /fe
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
@@ -14,7 +14,7 @@ COPY backend/src ./src
 COPY --from=frontend /fe/dist ./src/main/resources/static
 RUN mvn package -B
 
-FROM eclipse-temurin:17.0.20.1_1-jre-noble@sha256:e13d2fc95a199cda333a2d8ce67a48727029dda50782bb8ecaced710932ac920
+FROM eclipse-temurin:17.0.21.1_2-jre-noble@sha256:01fbc1a9e611a4a5e40655d434de8675525349213fc1a8211bb4fca16886876e
 # Use the Azure Ubuntu archive for amd64 and HTTPS for all Ubuntu sources.
 RUN sed -E -i \
     -e 's#^URIs: https?://(archive|security)\.ubuntu\.com/#URIs: https://azure.archive.ubuntu.com/#' \
