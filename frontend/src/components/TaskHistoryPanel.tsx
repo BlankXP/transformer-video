@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { AuthError, deleteTask, listTaskPage, retryTask } from "../api/client";
 import { startPolling } from "../hooks/polling";
 import { createTaskRequests } from "../hooks/taskRequests";
@@ -18,6 +18,7 @@ type Action = "retry" | "delete";
 function TaskHistoryPanel({ selectedTaskId, onTaskSelect, onRetry, onDelete, onError }: Props) {
   const [cursors, setCursors] = useState<(string | null)[]>([null]);
   const cursor = cursors[cursors.length - 1];
+  const activePage = useRef(cursors);
   const [loaded, setLoaded] = useState<{ cursor: string | null; page: TaskPage } | null>(null);
   const [failure, setFailure] = useState<{ cursor: string | null; message: string } | null>(null);
   const [fetching, setFetching] = useState(false);
@@ -25,15 +26,19 @@ function TaskHistoryPanel({ selectedTaskId, onTaskSelect, onRetry, onDelete, onE
   const [actions] = useState(createTaskRequests);
   const poller = useRef<ReturnType<typeof startPolling> | null>(null);
 
-  const fetchPage = useCallback(async (signal: AbortSignal) => {
+  const fetchPage = useEffectEvent(async (signal: AbortSignal) => {
+    const pageRequest = activePage.current;
+    const cursor = pageRequest[pageRequest.length - 1];
     setFetching(true);
     try {
       const page = await listTaskPage(cursor, signal);
       if (signal.aborted) return false;
+      if (activePage.current !== pageRequest) return;
       setLoaded({ cursor, page });
       setFailure(null);
     } catch (error) {
       if (signal.aborted) return false;
+      if (activePage.current !== pageRequest) return;
       setFailure({ cursor, message: error instanceof Error ? error.message : "任务列表加载失败" });
       if (error instanceof AuthError) {
         onError(error);
@@ -42,18 +47,24 @@ function TaskHistoryPanel({ selectedTaskId, onTaskSelect, onRetry, onDelete, onE
     } finally {
       if (!signal.aborted) setFetching(false);
     }
-  }, [cursor, onError]);
+  });
 
   useEffect(() => {
-    const current = startPolling(fetchPage, 10000);
+    const current = startPolling(signal => fetchPage(signal), 10000);
     poller.current = current;
     return () => {
       current.stop();
       poller.current = null;
     };
-  }, [fetchPage]);
+  }, []);
 
   useEffect(() => () => actions.cancel(), [actions]);
+
+  function navigate(next: (current: (string | null)[]) => (string | null)[]) {
+    activePage.current = next(activePage.current);
+    setCursors(activePage.current);
+    poller.current?.refresh(true);
+  }
 
   async function runAction(taskId: string, action: Action) {
     if (action === "delete" && !confirm("确定删除该任务？删除后不可恢复。")) return;
@@ -116,7 +127,7 @@ function TaskHistoryPanel({ selectedTaskId, onTaskSelect, onRetry, onDelete, onE
           <button
             type="button"
             disabled={cursors.length === 1}
-            onClick={() => setCursors(current => current.slice(0, -1))}
+            onClick={() => navigate(current => current.slice(0, -1))}
             className="rounded px-3 py-1 text-blue-700 disabled:text-gray-500"
           >
             上一页
@@ -126,7 +137,7 @@ function TaskHistoryPanel({ selectedTaskId, onTaskSelect, onRetry, onDelete, onE
             type="button"
             disabled={!nextCursor}
             onClick={() => {
-              if (nextCursor) setCursors(current => [...current, nextCursor]);
+              if (nextCursor) navigate(current => [...current, nextCursor]);
             }}
             className="rounded px-3 py-1 text-blue-700 disabled:text-gray-500"
           >

@@ -4,6 +4,10 @@ services:
       # 前端已合并进后端：构建上下文为仓库根目录，镜像内先构建前端再打进 jar
       context: .
       dockerfile: backend/Dockerfile
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org/}
+        MAVEN_MIRROR_URL: ${MAVEN_MIRROR_URL:-https://repo.maven.apache.org/maven2}
+        UBUNTU_APT_MIRROR: ${UBUNTU_APT_MIRROR:-https://azure.archive.ubuntu.com/ubuntu}
     # 公网入口由同主机的 HTTPS 反向代理提供
     ports:
       - "127.0.0.1:8000:8000"

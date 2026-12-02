@@ -37,16 +37,11 @@ final class TaskFiles {
         }
     }
 
-    static void removeOldArtifact(Path directory, String value, Path replacement) {
-        Path old = resolveArtifact(directory, value);
-        if (old != null && !old.equals(replacement)) deleteTemporary(old);
-    }
-
     static void deleteTemporary(Path path) {
         if (path == null) return;
         try {
             Files.deleteIfExists(path);
-        } catch (IOException e) {
+        } catch (IOException | SecurityException e) {
             log.warn("任务文件待清理: {}", path.getFileName(), e);
         }
     }

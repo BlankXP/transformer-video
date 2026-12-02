@@ -49,7 +49,7 @@ public class SubtitleController {
         if (!success) {
             return ResponseEntity.notFound().build();
         }
-        return ResponseEntity.ok(Map.of("message", "字幕已保存"));
+        return ResponseEntity.ok(Map.of("task_id", taskId, "message", "字幕已保存"));
     }
 
     public record SubtitleUpdate(Long revision, List<SubtitleEntry> subtitles) {}

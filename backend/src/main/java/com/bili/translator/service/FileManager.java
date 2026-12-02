@@ -116,6 +116,10 @@ public class FileManager {
         return isOwned(dir) && Files.isRegularFile(dir.resolve(DELETING), NOFOLLOW_LINKS);
     }
 
+    public boolean isDeletionPending(String taskId) {
+        return validId(taskId) && deletionPending(root.resolve(taskId));
+    }
+
     public void markForDeletion(String taskId) throws IOException {
         Path dir = getTaskDir(taskId);
         if (!Files.exists(dir, NOFOLLOW_LINKS)) return;

@@ -7,6 +7,7 @@ import com.bili.translator.model.TaskProgress;
 import com.bili.translator.model.TaskResult;
 import com.bili.translator.model.TaskSummary;
 import com.bili.translator.service.FileManager;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -89,6 +90,45 @@ class TaskStoreTest {
         assertThatThrownBy(() -> store.page(0, null)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> store.page(101, null)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> store.page(20, "invalid")).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void interruptedReplacementLeavesTheLastCompleteSnapshotAndIgnoresTemporaryFiles() throws Exception {
+        var task = store.create(request("av170001"));
+        String id = task.getTaskId();
+        Path dir = root.resolve(id);
+        task.setStage(FAILED);
+        task.setMessage("last complete");
+        Path backup = dir.resolve("task_meta.json.bak");
+        // Make backup rotation fail after the candidate has been written.
+        Files.createDirectory(backup);
+        Files.writeString(backup.resolve("unmovable"), "fixture");
+        assertThatThrownBy(() -> store.save(task)).isInstanceOf(TaskStorageException.class);
+        assertThat(store.progress(id).stage()).isEqualTo(DOWNLOADING);
+        Files.delete(backup.resolve("unmovable"));
+        Files.delete(backup);
+        store.save(task);
+
+        Files.writeString(dir.resolve("task_meta-crashed.tmp"), "{\"stage\":\"completed\"");
+        createStore();
+        store.load();
+        assertThat(store.progress(id).stage()).isEqualTo(FAILED);
+        assertThat(store.progress(id).message()).isEqualTo("last complete");
+    }
+
+    @Test
+    void restoresTheLegacyBackupAndDoesNotReplaceItWithCorruptPrimary() throws Exception {
+        String id = fixture("00000000-0000-0000-0000-000000000010", 42);
+        Path dir = root.resolve(id);
+        Path primary = dir.resolve("task_meta.json");
+        Path backup = dir.resolve("task_meta.json.bak");
+        String legacy = Files.readString(primary);
+        Files.move(primary, backup);
+        Files.writeString(primary, legacy + "{");
+        store.load();
+        assertThat(store.detail(id).createdAt()).isEqualTo(42);
+        assertThat(Files.readString(backup)).isEqualTo(legacy);
+        assertThat(new ObjectMapper().readTree(primary.toFile()).path("task_id").asText()).isEqualTo(id);
     }
 
     private String fixture(String id, long createdAt) throws Exception {

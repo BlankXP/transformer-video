@@ -56,7 +56,10 @@ final class TaskCheckpoints {
                 result.setAudioPath(null);
                 result.setDuration(0);
             }
-            if (!valid.contains(RECOGNIZING)) result.setRecognizedTextPath(null);
+            if (!valid.contains(RECOGNIZING)) {
+                result.setRecognizedTextPath(null);
+                result.setTranscriptPath(null);
+            }
             if (!valid.contains(TRANSLATING)) result.setSubtitles(null);
             if (!valid.contains(GENERATING_SUBTITLE)) result.setSrtPath(null);
             if (!valid.contains(BURNING_SUBTITLE)) result.setBurnedVideoPath(null);
@@ -69,7 +72,7 @@ final class TaskCheckpoints {
         return result == null
                 || !isNonempty(dir.resolve("video.mp4"))
                 || hasValue(result.getSrtPath()) && !isNonempty(resolveArtifact(dir, result.getSrtPath()))
-                || hasValue(result.getRecognizedTextPath()) && !Files.isRegularFile(dir.resolve("recognized.txt"), NOFOLLOW_LINKS)
+                || hasValue(result.getRecognizedTextPath()) && !isNonempty(resolveArtifact(dir, result.getRecognizedTextPath()))
                 || hasValue(result.getBurnedVideoPath()) && !isNonempty(resolveArtifact(dir, result.getBurnedVideoPath()));
     }
 
@@ -77,8 +80,8 @@ final class TaskCheckpoints {
         return switch (stage) {
             case DOWNLOADING -> isNonempty(dir.resolve("video.mp4"));
             case EXTRACTING_AUDIO -> isNonempty(dir.resolve("audio.wav"));
-            case RECOGNIZING -> Files.isRegularFile(dir.resolve("recognized.txt"), NOFOLLOW_LINKS)
-                    && hasTranscript(dir.resolve("recognized.json"));
+            case RECOGNIZING -> (!hasValue(result.getRecognizedTextPath())
+                    || isNonempty(resolveArtifact(dir, result.getRecognizedTextPath()))) && hasTranscript(transcript(result, dir));
             case TRANSLATING -> result.getSubtitles() != null;
             case GENERATING_SUBTITLE -> isNonempty(resolveArtifact(dir, result.getSrtPath()));
             case BURNING_SUBTITLE -> isNonempty(resolveArtifact(dir, result.getBurnedVideoPath()));
@@ -87,12 +90,16 @@ final class TaskCheckpoints {
     }
 
     private static boolean hasTranscript(Path path) {
-        if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) return false;
+        if (path == null || !Files.isRegularFile(path, NOFOLLOW_LINKS)) return false;
         try {
             return readTranscript(path) != null;
         } catch (IOException e) {
             return false;
         }
+    }
+
+    static Path transcript(TaskResult result, Path dir) {
+        return hasValue(result.getTranscriptPath()) ? resolveArtifact(dir, result.getTranscriptPath()) : dir.resolve("recognized.json");
     }
 
     static List<RecognizedItem> readTranscript(Path path) throws IOException {

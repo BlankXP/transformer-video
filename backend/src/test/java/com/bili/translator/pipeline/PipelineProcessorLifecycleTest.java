@@ -13,8 +13,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.Queue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
@@ -31,6 +35,8 @@ class PipelineProcessorLifecycleTest {
     private final AtomicBoolean preparationFails = new AtomicBoolean();
     private final AtomicBoolean extractionFails = new AtomicBoolean();
     private final AtomicInteger downloads = new AtomicInteger();
+    private Runnable beforeEnqueue = () -> {};
+    private Runnable beforeDelete = () -> {};
 
     @Test
     void onlyEquivalentSubmissionsReuseAScheduledTask() {
@@ -82,6 +88,80 @@ class PipelineProcessorLifecycleTest {
         assertThat(processor.retry(existing.taskId())).isTrue();
         queued.remove().run();
         assertThat(processor.progress(existing.taskId()).stage().wireName()).isEqualTo("completed");
+    }
+
+    @Test
+    void aRetryReservesTheTaskAgainstConcurrentDeletionAndAnotherRetry() throws Exception {
+        var processor = processor();
+        String id = processor.submit(request("BV1xx411c7mD", false)).taskId();
+        preparationFails.set(true);
+        queued.remove().run();
+        preparationFails.set(false);
+
+        var reserved = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var contenders = new CountDownLatch(2);
+        beforeEnqueue = () -> { reserved.countDown(); await(release); };
+        var threads = Executors.newFixedThreadPool(3);
+        try {
+            var accepted = threads.submit(() -> processor.retry(id));
+            await(reserved);
+            var delete = threads.submit(() -> { contenders.countDown(); return processor.deleteTask(id); });
+            var second = threads.submit(() -> { contenders.countDown(); return processor.retry(id); });
+            await(contenders);
+            release.countDown();
+            assertThat(accepted.get(5, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> delete.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> second.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class);
+            assertThat(queued).hasSize(1);
+            queued.remove().run();
+        } finally {
+            release.countDown();
+            threads.shutdownNow();
+        }
+    }
+
+    @Test
+    void expiryThatStartsFirstPreventsAConcurrentRetryAndSurvivesRestart() throws Exception {
+        String id = "00000000-0000-0000-0000-000000000001";
+        Path dir = Files.createDirectory(root.resolve(id));
+        Files.writeString(dir.resolve("task_meta.json"), """
+                {"task_id":"%s","created_at":1,"stage":"failed",
+                 "request":{"url":"BV1xx411c7mD","translate_subtitles":false}}
+                """.formatted(id));
+        var processor = processor();
+
+        var deleting = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var retrying = new CountDownLatch(1);
+        beforeDelete = () -> { deleting.countDown(); await(release); };
+        var threads = Executors.newFixedThreadPool(2);
+        try {
+            var cleanup = threads.submit(processor::cleanupExpiredTasks);
+            await(deleting);
+            var retry = threads.submit(() -> { retrying.countDown(); return processor.retry(id); });
+            await(retrying);
+            release.countDown();
+            cleanup.get(5, TimeUnit.SECONDS);
+            assertThat(retry.get(5, TimeUnit.SECONDS)).isFalse();
+            assertThat(queued).isEmpty();
+            assertThat(processor().progress(id)).isNull();
+            assertThat(dir).doesNotExist();
+        } finally {
+            release.countDown();
+            threads.shutdownNow();
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            if (!latch.await(5, TimeUnit.SECONDS)) throw new AssertionError("test barrier timed out");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
     }
 
     @Test
@@ -141,6 +221,7 @@ class PipelineProcessorLifecycleTest {
         properties.setTempDir(root.toString());
         Executor executor = job -> {
             if (reject.get()) throw new RejectedExecutionException();
+            beforeEnqueue.run();
             queued.add(job);
         };
         FileManager files = new FileManager(properties) {
@@ -148,6 +229,11 @@ class PipelineProcessorLifecycleTest {
             public Path createTaskDir(String taskId) {
                 if (preparationFails.get()) throw new IllegalStateException("test directory failure");
                 return super.createTaskDir(taskId);
+            }
+
+            @Override public void markForDeletion(String taskId) throws java.io.IOException {
+                beforeDelete.run();
+                super.markForDeletion(taskId);
             }
         };
         VideoDownloader downloader = new VideoDownloader(properties) {

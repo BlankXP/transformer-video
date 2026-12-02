@@ -6,6 +6,7 @@ import com.bili.translator.model.SubtitleEntry;
 import com.bili.translator.model.TaskIssue;
 import com.bili.translator.model.TaskStage;
 import com.bili.translator.model.TaskArtifact;
+import com.bili.translator.model.TaskStatus;
 import com.bili.translator.service.*;
 import com.bili.translator.websocket.ProgressWebSocketHandler;
 import org.junit.jupiter.api.Test;
@@ -28,6 +29,8 @@ class PipelinePartialResultTest {
     private boolean burnFails;
     private boolean silent;
     private boolean recognitionPartial;
+    private boolean allRecognitionFailed;
+    private boolean burnCheckpointWriteFails;
 
     @Test
     void failedBurnKeepsSrtAndRetryOnlyRunsBurn() {
@@ -70,6 +73,42 @@ class PipelinePartialResultTest {
     }
 
     @Test
+    void allFailedSegmentsRemainRetryableWithTheirTimeRanges() {
+        allRecognitionFailed = true;
+        String id = start(pipeline());
+        var restarted = pipeline();
+        assertThat(restarted.progress(id).stage()).isEqualTo(TaskStage.FAILED);
+        assertThat(restarted.detail(id).issues()).extracting(TaskIssue::startSeconds).containsExactly(0.0, 10.0, 20.0);
+        assertThat(restarted.artifact(id, TaskArtifact.VIDEO)).exists();
+        assertThat(restarted.artifact(id, TaskArtifact.SRT)).isNull();
+        assertThat(translates).hasValue(0);
+        assertThat(burns).hasValue(0);
+
+        allRecognitionFailed = false;
+        assertThat(restarted.retry(id)).isTrue();
+        assertThat(restarted.progress(id).stage()).isEqualTo(TaskStage.COMPLETED);
+    }
+
+    @Test
+    void aFailedCheckpointCannotBeConfirmedByTheFailureHandler() throws Exception {
+        burnCheckpointWriteFails = true;
+        var pipeline = pipeline();
+        String id = start(pipeline);
+        assertThat(pipeline.progress(id).stage()).isEqualTo(TaskStage.FAILED);
+        assertThat(pipeline.artifact(id, TaskArtifact.SRT)).exists();
+        assertThat(pipeline.artifact(id, TaskArtifact.BURNED)).isNull();
+        String metadata = Files.readString(root.resolve(id).resolve("task_meta.json"));
+        assertThat(metadata).contains("generating_subtitle\"").doesNotContain(",burning_subtitle");
+
+        var restarted = pipeline();
+        assertThat(restarted.retry(id)).isTrue();
+        assertThat(restarted.progress(id).stage()).isEqualTo(TaskStage.COMPLETED);
+        assertThat(recognizes).hasValue(1);
+        assertThat(translates).hasValue(1);
+        assertThat(burns).hasValue(2);
+    }
+
+    @Test
     void validRevisionPublishesNewSrtAndInvalidatesBurnWhileStaleEditConflicts() throws Exception {
         var pipeline = pipeline();
         String id = start(pipeline);
@@ -84,13 +123,31 @@ class PipelinePartialResultTest {
         var updated = pipeline.detail(id);
         assertThat(updated.subtitleRevision()).isEqualTo(revision + 1);
         assertThat(pipeline.artifact(id, TaskArtifact.BURNED)).isNull();
-        assertThat(oldBurn).doesNotExist();
+        assertThat(oldBurn).exists();
         assertThatThrownBy(() -> pipeline.updateSubtitles(id, revision, updated.subtitles()))
                 .isInstanceOf(IllegalStateException.class);
 
         assertThat(pipeline.retry(id)).isTrue();
         assertThat(pipeline.artifact(id, TaskArtifact.BURNED).toString()).contains("v" + (revision + 1));
+        assertThat(oldBurn).doesNotExist();
         assertThat(translates).hasValue(1);
+    }
+
+    @Test
+    void aCorruptEditSnapshotFallsBackToThePreviousSrtAndBurn() throws Exception {
+        var pipeline = pipeline();
+        String id = start(pipeline);
+        var original = pipeline.detail(id);
+        Path oldSrt = pipeline.artifact(id, TaskArtifact.SRT);
+        Path oldBurn = pipeline.artifact(id, TaskArtifact.BURNED);
+        assertThat(pipeline.updateSubtitles(id, original.subtitleRevision(), List.of(cue("00:00:01,000", "00:00:03,000")))).isTrue();
+        Files.writeString(root.resolve(id).resolve("task_meta.json"), "{");
+
+        var restarted = pipeline();
+        assertThat(restarted.detail(id).subtitleRevision()).isEqualTo(original.subtitleRevision());
+        assertThat(restarted.progress(id).stage()).isEqualTo(TaskStage.COMPLETED);
+        assertThat(restarted.artifact(id, TaskArtifact.SRT)).isEqualTo(oldSrt).exists();
+        assertThat(restarted.artifact(id, TaskArtifact.BURNED)).isEqualTo(oldBurn).exists();
     }
 
     @Test
@@ -120,7 +177,7 @@ class PipelinePartialResultTest {
         assertThat(restarted.progress(id)).isNull();
         assertThat(extraDirectory).exists();
         Files.delete(extraDirectory);
-        restarted.cleanupExpiredTasks();
+        assertThat(restarted.deleteTask(id)).isTrue();
         assertThat(root.resolve(id)).doesNotExist();
     }
 
@@ -163,14 +220,20 @@ class PipelinePartialResultTest {
             @Override public RecognitionReport recognize(Path audio, double duration, BiConsumer<Float, String> progress) {
                 assertThat(duration).isEqualTo(30);
                 recognizes.incrementAndGet();
-                if (silent) return new RecognitionReport(List.of(), List.of());
+                if (silent) return new RecognitionReport(List.of(), List.of(), false);
+                if (allRecognitionFailed) {
+                    var issues = java.util.stream.IntStream.range(0, 3)
+                            .mapToObj(i -> new TaskIssue(TaskStage.RECOGNIZING, "asr_segment_failed", "missing", 10.0 * i, 10.0 * (i + 1)))
+                            .toList();
+                    return new RecognitionReport(List.of(), issues, true);
+                }
                 var item = new RecognizedItem();
                 item.setText("speech");
                 item.setStartTime(1);
                 item.setEndTime(3);
                 var issues = recognitionPartial
                         ? List.of(new TaskIssue(TaskStage.RECOGNIZING, "asr_segment_failed", "missing", 10.0, 20.0)) : List.<TaskIssue>of();
-                return new RecognitionReport(List.of(item), issues);
+                return new RecognitionReport(List.of(item), issues, false);
             }
         };
         var translator = new TranslatorService(props) {
@@ -188,7 +251,15 @@ class PipelinePartialResultTest {
             }
         };
         var files = new FileManager(props);
-        var store = new TaskStore(props, files);
+        var store = new TaskStore(props, files) {
+            @Override void save(TaskStatus task) {
+                if (burnCheckpointWriteFails && TaskCheckpoints.recorded(task.getResult()).contains(TaskStage.BURNING_SUBTITLE)) {
+                    burnCheckpointWriteFails = false;
+                    throw new TaskStorageException(new IOException("simulated checkpoint failure"));
+                }
+                super.save(task);
+            }
+        };
         store.load();
         var subtitles = new SubtitleGenerator();
         var media = new MediaPipeline(store, files, downloader, audio, asr, translator,

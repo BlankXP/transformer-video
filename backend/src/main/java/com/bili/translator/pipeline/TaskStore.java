@@ -12,6 +12,7 @@ import com.bili.translator.model.TaskResult;
 import com.bili.translator.model.TaskStatus;
 import com.bili.translator.model.TaskSummary;
 import com.bili.translator.service.FileManager;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import jakarta.annotation.PostConstruct;
@@ -20,12 +21,14 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
@@ -37,6 +40,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import static com.bili.translator.model.TaskStage.*;
 import static com.bili.translator.pipeline.TaskFiles.*;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
+import static java.nio.file.StandardOpenOption.WRITE;
 
 @Component
 public class TaskStore {
@@ -48,7 +52,8 @@ public class TaskStore {
 
     private final FileManager files;
     private final Path root;
-    private final ObjectMapper mapper = new ObjectMapper().setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE);
+    private final ObjectMapper mapper = new ObjectMapper().setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private final Map<String, Snapshot> snapshots = new ConcurrentHashMap<>();
     private final Map<TaskKey, String> byRequest = new HashMap<>();
     private final NavigableSet<HistoryKey> history = new TreeSet<>(NEWEST_FIRST);
@@ -101,7 +106,7 @@ public class TaskStore {
         insert(status);
         if (interrupted || missingMedia || recovered || repaired) {
             try {
-                persist(status, !recovered);
+                persist(Snapshot.capture(status), !recovered);
             } catch (TaskStorageException e) {
                 log.warn("恢复任务元数据后无法写回: {}", status.getTaskId(), e);
             }
@@ -147,27 +152,58 @@ public class TaskStore {
         }
     }
 
-    private void persist(TaskStatus status, boolean keepPrevious) {
+    private void persist(Snapshot snapshot, boolean keepPrevious) {
         Path pending = null;
         Path backup = null;
         try {
-            Path dir = files.getTaskDir(status.getTaskId());
+            Path dir = files.getTaskDir(snapshot.progress().taskId());
             if (!Files.isDirectory(dir, NOFOLLOW_LINKS)) throw new IOException("任务目录不存在");
             Path meta = dir.resolve(META_FILE);
+            Path previousFile = dir.resolve(META_BACKUP);
             pending = Files.createTempFile(dir, "task_meta-", ".tmp");
-            mapper.writeValue(pending.toFile(), status);
-            if (keepPrevious && Files.isRegularFile(meta, NOFOLLOW_LINKS)) {
+            mapper.writeValue(pending.toFile(), snapshot.workingCopy());
+            force(pending);
+            TaskStatus previous = keepPrevious ? read(meta) : null;
+            TaskStatus replacedBackup = null;
+            if (previous != null) {
+                replacedBackup = read(previousFile);
                 backup = Files.createTempFile(dir, "task_backup-", ".tmp");
                 Files.copy(meta, backup, StandardCopyOption.REPLACE_EXISTING);
-                Files.move(backup, dir.resolve(META_BACKUP), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                force(backup);
+                Files.move(backup, previousFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             }
             Files.move(pending, meta, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            if (replacedBackup != null) {
+                Set<Path> obsolete = versionedArtifacts(dir, replacedBackup.getResult());
+                obsolete.removeAll(versionedArtifacts(dir, previous.getResult()));
+                obsolete.removeAll(versionedArtifacts(dir, snapshot.result()));
+                obsolete.forEach(TaskFiles::deleteTemporary);
+            }
         } catch (IOException | RuntimeException e) {
             throw new TaskStorageException(e);
         } finally {
             deleteTemporary(pending);
             deleteTemporary(backup);
         }
+    }
+
+    private static void force(Path path) throws IOException {
+        try (var channel = FileChannel.open(path, WRITE)) {
+            channel.force(true);
+        }
+    }
+
+    private static Set<Path> versionedArtifacts(Path dir, TaskResult result) {
+        Set<Path> paths = new HashSet<>();
+        if (result != null) {
+            for (String value : new String[]{result.getSrtPath(), result.getBurnedVideoPath(),
+                    result.getRecognizedTextPath(), result.getTranscriptPath()}) {
+                Path path = resolveArtifact(dir, value);
+                if (path != null && path.getFileName().toString().matches(
+                        "subtitles-v\\d+\\.srt|video_burned-v\\d+\\.mp4|recognized-v\\d+\\.(txt|json)")) paths.add(path);
+            }
+        }
+        return paths;
     }
 
     synchronized TaskStatus create(ProcessRequest request) {
@@ -183,7 +219,7 @@ public class TaskStore {
         } catch (IOException e) {
             throw new TaskStorageException(e);
         }
-        persist(task, false);
+        persist(Snapshot.capture(task), false);
         insert(task);
         return task;
     }
@@ -221,12 +257,9 @@ public class TaskStore {
     }
 
     void save(TaskStatus task) {
-        persist(task, true);
-        publish(task);
-    }
-
-    void publish(TaskStatus task) {
-        snapshots.computeIfPresent(task.getTaskId(), (id, previous) -> Snapshot.capture(task));
+        Snapshot snapshot = Snapshot.capture(task);
+        persist(snapshot, true);
+        snapshots.replace(task.getTaskId(), snapshot);
     }
 
     void publishProgress(TaskProgress progress) {
@@ -244,10 +277,6 @@ public class TaskStore {
         if (video.isEmpty()) return null;
         return snapshots.values().stream().filter(snapshot -> video.equals(snapshot.videoKey()))
                 .map(Snapshot::progress).findFirst().orElse(null);
-    }
-
-    synchronized List<TaskSummary> summaries() {
-        return history.stream().map(key -> snapshots.get(key.taskId()).summary()).toList();
     }
 
     synchronized TaskPage page(int limit, String cursor) {

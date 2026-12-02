@@ -5,9 +5,11 @@ import com.bili.translator.util.ProcessRunner;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -82,11 +84,67 @@ class MediaResourceLimitsTest {
 
     @Test
     void continuousSpeechIsSplitAtTheHardLimitAndCallsHaveAnExhaustibleBudget() {
-        var segments = SpeechRecognitionService.splitSegments(List.of(new SpeechRecognitionService.AudioSegment(0, 710)), 300);
+        var active = SpeechRecognitionService.activeSegments(List.of(), 710);
+        var segments = SpeechRecognitionService.splitSegments(active, 300);
         assertThat(segments).extracting(segment -> segment.end - segment.start).containsExactly(300.0, 300.0, 110.0);
         var budget = new ExternalCallBudget(Duration.ofMinutes(10), 2);
         assertThat(budget.claim(Duration.ofSeconds(5))).isEqualTo(Duration.ofSeconds(5));
         assertThat(budget.claim(Duration.ofSeconds(5))).isEqualTo(Duration.ofSeconds(5));
         assertThatThrownBy(() -> budget.claim(Duration.ofSeconds(5))).isInstanceOf(ExternalCallBudget.Exhausted.class);
+    }
+
+    @Test
+    void longSilenceIsSkippedWithoutMovingLaterSpeech() {
+        var active = SpeechRecognitionService.activeSegments(List.of(new double[]{10, 50}), 61);
+        var segments = SpeechRecognitionService.splitSegments(active, 10);
+        assertThat(segments).extracting(segment -> segment.start).containsExactly(0.0, 50.0, 60.0);
+        assertThat(segments).extracting(segment -> segment.end).containsExactly(10.0, 60.0, 61.0);
+        assertThat(SpeechRecognitionService.activeSegments(List.of(new double[]{0, 61}), 61)).isEmpty();
+    }
+
+    @Test
+    void recognitionRetriesOnlyTheMissingMiddleAndOrdersCuesAcrossBoundaries() throws Exception {
+        var settings = new AppProperties();
+        settings.setAudioSegmentDuration(10);
+        settings.setDashscopeApiKey("fixture");
+        Path wav = Files.writeString(directory.resolve("audio.wav"), "fixture");
+        var calls = new ArrayList<Double>();
+        var initial = recognizer(settings, calls, true).recognize(wav, 30, null);
+        assertThat(calls).containsExactly(0.0, 10.0, 20.0);
+        assertThat(initial.allSegmentsFailed()).isFalse();
+        assertThat(initial.issues()).singleElement().satisfies(issue -> {
+            assertThat(issue.startSeconds()).isEqualTo(10);
+            assertThat(issue.endSeconds()).isEqualTo(20);
+        });
+
+        calls.clear();
+        var retry = recognizer(settings, calls, false).recognize(wav, 30, null);
+        assertThat(calls).containsExactly(10.0);
+        assertThat(retry.issues()).isEmpty();
+        assertThat(retry.items()).extracting(SpeechRecognitionService.RecognizedItem::getStartTime)
+                .containsExactly(0.0, 9.5, 10.0, 19.5, 20.0, 29.5);
+        assertThat(retry.items()).extracting(SpeechRecognitionService.RecognizedItem::getEndTime)
+                .containsExactly(0.5, 10.0, 10.5, 20.0, 20.5, 30.0);
+    }
+
+    private SpeechRecognitionService recognizer(AppProperties settings, List<Double> calls, boolean failMiddle) {
+        return new SpeechRecognitionService(settings) {
+            @Override List<double[]> detectSilence(Path audioPath, double duration) { return List.of(); }
+
+            @Override List<RecognizedItem> recognizeSegment(Path audio, double duration, AudioSegment segment,
+                                                           ExternalCallBudget budget) throws IOException {
+                calls.add(segment.start);
+                if (failMiddle && segment.start == 10) throw new IOException("simulated recognition failure");
+                return List.of(cue(9.5, 10.4), cue(-0.1, 0.5));
+            }
+        };
+    }
+
+    private SpeechRecognitionService.RecognizedItem cue(double start, double end) {
+        var item = new SpeechRecognitionService.RecognizedItem();
+        item.setText("cross-boundary speech");
+        item.setStartTime(start);
+        item.setEndTime(end);
+        return item;
     }
 }

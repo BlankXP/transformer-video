@@ -82,7 +82,12 @@ public class MediaPipeline {
             List<TaskIssue> issues = new ArrayList<>();
             List<RecognizedItem> recognized = null;
             if (!completed.contains(RECOGNIZING)) {
-                recognized = recognize(execution, issues);
+                var report = recognize(execution, issues);
+                if (report.allSegmentsFailed()) {
+                    fail(task, "所有语音片段均识别失败，可重试");
+                    return;
+                }
+                recognized = report.items();
                 if (recognized.stream().noneMatch(item -> hasValue(item.getText()))) {
                     finish(task, issues.isEmpty() ? NO_SPEECH : PARTIAL, issues.isEmpty()
                             ? "未识别到可用语音，原视频可下载" : "语音识别未完成，可重试缺失时段");
@@ -91,7 +96,7 @@ public class MediaPipeline {
             }
 
             if (!completed.contains(TRANSLATING)) {
-                if (recognized == null) recognized = TaskCheckpoints.readTranscript(execution.transcript());
+                if (recognized == null) recognized = TaskCheckpoints.readTranscript(TaskCheckpoints.transcript(execution.result(), dir));
                 translate(execution, recognized, issues);
             }
 
@@ -119,10 +124,7 @@ public class MediaPipeline {
             if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             String message = e instanceof TaskStorageException || e instanceof FileManager.DiskBudgetExceeded
                     ? e.getMessage() : "任务在当前阶段处理失败，可稍后重试";
-            if (task.getResult() != null) {
-                task.getResult().setIssues(List.of(TaskIssue.atStage(task.getStage(), "stage_failed", message)));
-            }
-            fail(task, message);
+            fail(task, message, TaskIssue.atStage(task.getStage(), "stage_failed", message));
         }
     }
 
@@ -150,6 +152,7 @@ public class MediaPipeline {
             }
         }
         audio.extract(work.video(), work.audio());
+        if (!isNonempty(work.audio())) throw new IOException("提取的音频缺失或为空");
         progress(task, EXTRACTING_AUDIO, 0.30f, "音频提取完成");
         work.result().setAudioPath(work.audio().toString());
         try {
@@ -162,7 +165,7 @@ public class MediaPipeline {
         checkpoint(task, EXTRACTING_AUDIO);
     }
 
-    private List<RecognizedItem> recognize(Execution work, List<TaskIssue> issues) throws Exception {
+    private SpeechRecognitionService.RecognitionReport recognize(Execution work, List<TaskIssue> issues) throws Exception {
         var task = work.task();
         var result = work.result();
         progress(task, RECOGNIZING, 0.30f, "开始语音识别");
@@ -170,23 +173,40 @@ public class MediaPipeline {
         var report = speech.recognize(work.audio(), result.getDuration(),
                 (value, message) -> progress(task, RECOGNIZING, 0.30f + value * 0.35f, message));
         issues.addAll(report.issues());
-        result.setIssues(List.copyOf(issues));
+        if (!hasValue(result.getSrtPath()) || report.allSegmentsFailed()) result.setIssues(List.copyOf(issues));
 
-        TaskCheckpoints.writeTranscript(work.transcript(), report.items());
-        Path text = work.dir().resolve("recognized.txt");
-        boolean hasSpeech = false;
-        try (var writer = Files.newBufferedWriter(text)) {
-            for (var item : report.items()) {
-                if (!hasValue(item.getText())) continue;
-                writer.write(item.getText());
-                writer.newLine();
-                hasSpeech = true;
-            }
+        if (report.allSegmentsFailed()) {
+            store.save(task);
+            return report;
         }
-        files.checkDiskBudget(task.getTaskId());
-        result.setRecognizedTextPath(hasSpeech ? text.toString() : null);
-        if (issues.isEmpty()) checkpoint(task, RECOGNIZING);
-        return report.items();
+        Path transcript = null;
+        Path text = null;
+        try {
+            if (issues.isEmpty()) {
+                transcript = Files.createTempFile(work.dir(), "recognized-v", ".json");
+                TaskCheckpoints.writeTranscript(transcript, report.items());
+            }
+            var lines = report.items().stream().map(RecognizedItem::getText).filter(TaskFiles::hasValue).toList();
+            if (!lines.isEmpty()) {
+                text = Files.createTempFile(work.dir(), "recognized-v", ".txt");
+                Files.write(text, lines);
+            } else if (issues.isEmpty()) {
+                result.setIssues(List.of());
+                result.setSrtPath(null);
+                result.setBurnedVideoPath(null);
+                result.setSubtitles(List.of());
+            }
+            files.checkDiskBudget(task.getTaskId());
+            if (text != null || issues.isEmpty()) result.setRecognizedTextPath(text == null ? null : text.toString());
+            result.setTranscriptPath(transcript == null ? null : transcript.toString());
+            if (issues.isEmpty()) checkpoint(task, RECOGNIZING);
+            else store.save(task);
+            return report;
+        } catch (Exception e) {
+            deleteTemporary(text);
+            deleteTemporary(transcript);
+            throw e;
+        }
     }
 
     private void translate(Execution work, List<RecognizedItem> recognized, List<TaskIssue> issues) throws InterruptedException {
@@ -210,7 +230,8 @@ public class MediaPipeline {
             entries.add(entry);
         }
         result.setSubtitles(List.copyOf(entries));
-        if (issues.isEmpty()) checkpoint(task, TRANSLATING);
+        // 已发布 SRT 的字幕要与下载内容一致，等新版 SRT 写成后再一起发布。
+        if (issues.isEmpty() && !hasValue(result.getSrtPath())) checkpoint(task, TRANSLATING);
     }
 
     private void generateSubtitles(Execution work, boolean complete) throws IOException {
@@ -219,19 +240,18 @@ public class MediaPipeline {
         progress(task, GENERATING_SUBTITLE, 0.85f, "生成字幕");
         long revision = result.getSubtitleRevision() + 1;
         Path srt = work.dir().resolve("subtitles-v" + revision + ".srt");
-        subtitles.generateSrt(result.getSubtitles(), srt, true);
         try {
+            subtitles.generateSrt(result.getSubtitles(), srt, true);
+            if (!isNonempty(srt)) throw new IOException("字幕文件缺失或为空");
             files.checkDiskBudget(task.getTaskId());
-        } catch (FileManager.DiskBudgetExceeded e) {
+            result.setSubtitleRevision(revision);
+            result.setSrtPath(srt.toString());
+            if (complete) checkpoint(task, TRANSLATING, GENERATING_SUBTITLE);
+            else store.save(task);
+        } catch (IOException | RuntimeException e) {
             deleteTemporary(srt);
             throw e;
         }
-        String previous = result.getSrtPath();
-        result.setSubtitleRevision(revision);
-        result.setSrtPath(srt.toString());
-        if (complete) checkpoint(task, GENERATING_SUBTITLE);
-        else store.save(task);
-        removeOldArtifact(work.dir(), previous, srt);
     }
 
     private boolean burn(Execution work) throws IOException, InterruptedException {
@@ -240,17 +260,15 @@ public class MediaPipeline {
         progress(task, BURNING_SUBTITLE, 0.90f, "烧录字幕");
         Path srt = resolveArtifact(work.dir(), result.getSrtPath());
         Path burned = work.dir().resolve("video_burned-v" + result.getSubtitleRevision() + ".mp4");
-        Path pending = Files.createTempFile(work.dir(), "burn-", ".mp4");
+        Path pending = null;
         try {
             if (srt == null) throw new IOException("缺少字幕文件");
+            pending = Files.createTempFile(work.dir(), "burn-", ".mp4");
             burner.burn(work.video(), srt, pending);
             if (!isNonempty(pending)) throw new IOException("烧录产物缺失");
+            files.checkDiskBudget(task.getTaskId());
             Files.move(pending, burned, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            result.setBurnedVideoPath(burned.toString());
-            result.setIssues(List.of());
-            checkpoint(task, BURNING_SUBTITLE);
-            return true;
-        } catch (InterruptedException | TaskStorageException e) {
+        } catch (InterruptedException e) {
             throw e;
         } catch (Exception e) {
             log.warn("字幕烧录失败: task={}, type={}", task.getTaskId(), e.getClass().getSimpleName());
@@ -259,11 +277,20 @@ public class MediaPipeline {
         } finally {
             deleteTemporary(pending);
         }
+        result.setBurnedVideoPath(burned.toString());
+        result.setIssues(List.of());
+        try {
+            checkpoint(task, BURNING_SUBTITLE);
+        } catch (TaskStorageException e) {
+            deleteTemporary(burned);
+            throw e;
+        }
+        return true;
     }
 
-    private void checkpoint(TaskStatus task, TaskStage stage) {
+    private void checkpoint(TaskStatus task, TaskStage... stages) {
         var steps = TaskCheckpoints.recorded(task.getResult());
-        steps.add(stage);
+        steps.addAll(List.of(stages));
         TaskCheckpoints.writeSteps(task.getResult(), steps);
         store.save(task);
     }
@@ -281,11 +308,23 @@ public class MediaPipeline {
     }
 
     void fail(TaskStatus task, String message) {
-        var update = transition(task, FAILED, 0, message);
+        fail(task, message, null);
+    }
+
+    private void fail(TaskStatus task, String message, TaskIssue issue) {
+        var committed = store.workingCopy(task.getTaskId());
+        if (committed == null) return;
+        var update = transition(committed, FAILED, 0, message);
+        if (issue != null && committed.getResult() != null) {
+            var issues = new ArrayList<>(committed.getResult().getIssues());
+            issues.removeIf(existing -> "stage_failed".equals(existing.code()));
+            issues.add(issue);
+            committed.getResult().setIssues(List.copyOf(issues));
+        }
         try {
-            store.save(task);
+            store.save(committed);
         } catch (TaskStorageException e) {
-            store.publish(task);
+            store.publishProgress(update);
             log.error("保存失败状态失败: {}", task.getTaskId(), e);
         }
         progressEvents.sendProgress(update);
@@ -302,6 +341,5 @@ public class MediaPipeline {
         TaskResult result() { return task.getResult(); }
         Path video() { return dir.resolve("video.mp4"); }
         Path audio() { return dir.resolve("audio.wav"); }
-        Path transcript() { return dir.resolve("recognized.json"); }
     }
 }

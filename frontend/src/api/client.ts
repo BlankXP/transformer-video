@@ -191,8 +191,8 @@ export async function downloadFile(taskId: string, kind: DownloadKind, filename:
   link.remove();
 }
 
-export function saveSubtitle(taskId: string, revision: number, subtitles: SubtitleEntry[], signal?: AbortSignal): Promise<{ message: string }> {
-  return request<{ message: string }>(`/api/subtitle/${taskId}`, {
+export function saveSubtitle(taskId: string, revision: number, subtitles: SubtitleEntry[], signal?: AbortSignal) {
+  return request<{ task_id: string; message: string }>(`/api/subtitle/${taskId}`, {
     method: 'PUT',
     body: { revision, subtitles },
     signal,

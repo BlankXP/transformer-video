@@ -72,7 +72,7 @@ public class VideoController {
 
     @GetMapping("/tasks")
     public ResponseEntity<List<TaskSummary>> listTasks() {
-        return ResponseEntity.ok(processor.listSummaries());
+        return ResponseEntity.ok(processor.listPage(100, null).items());
     }
 
     @GetMapping("/tasks/page")

@@ -35,7 +35,7 @@ function App() {
   const reportError = useCallback((error: unknown) => {
     setToast({ text: error instanceof Error ? error.message : "操作失败", type: "error" });
   }, []);
-  const { taskId, run, status, loading, startTask, refreshStatus, selectTask, clearTask, saveSubtitles } = useTask(reportError);
+  const { taskId, run, status, loading, saving, startTask, refreshStatus, selectTask, clearTask, saveSubtitles } = useTask(reportError);
   const live = useWebSocket(authenticated ? taskId : null, run, reportError);
   const liveStage = live?.stage;
   const processingIssues = status?.issues ?? [];
@@ -83,11 +83,8 @@ function App() {
     await startTask(request);
   };
 
-  const handleSaveSubtitles = async (id: string, revision: number, updatedSubtitles: SubtitleEntry[]) => {
-    const result = await saveSubtitles(id, revision, updatedSubtitles);
-    if (result) {
-      setToast({ text: result.message || "字幕已保存", type: "ok" });
-    }
+  const handleSaveSubtitles = (id: string, revision: number, updatedSubtitles: SubtitleEntry[]) => {
+    void saveSubtitles(id, revision, updatedSubtitles, message => setToast({ text: message, type: "ok" }));
   };
 
   const toastNode = toast ? (
@@ -161,10 +158,10 @@ function App() {
           <VideoPlayer key={authenticated ? taskId : null} taskId={authenticated && status?.has_video ? status.task_id : null} onError={reportError} />
         </div>
         {authenticated && processingIssues.length > 0 && (
-          <details className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm">
-            <summary className="cursor-pointer font-medium">处理记录（{processingIssues.length} 项）</summary>
-            <ul className="mt-2 space-y-1">
-              {processingIssues.slice(0, 20).map((issue, index) => (
+          <details key={status?.task_id} open className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm">
+            <summary className="cursor-pointer font-medium">未完成内容（{processingIssues.length} 项）</summary>
+            <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto">
+              {processingIssues.map((issue, index) => (
                 <li key={index}>
                   {issue.start_seconds != null && issue.end_seconds != null && (
                     <span>{issue.start_seconds.toFixed(1)}–{issue.end_seconds.toFixed(1)} 秒 · </span>
@@ -172,7 +169,6 @@ function App() {
                   {issue.message}
                 </li>
               ))}
-              {processingIssues.length > 20 && <li>另有 {processingIssues.length - 20} 项未展开</li>}
             </ul>
           </details>
         )}
@@ -181,7 +177,7 @@ function App() {
             key={status.task_id + ":" + run + ":" + status.subtitle_revision}
             subtitles={status.subtitles}
             onSave={subtitles => handleSaveSubtitles(status.task_id, status.subtitle_revision, subtitles)}
-            disabled={loading}
+            disabled={loading || saving}
           />
         )}
         {authenticated && <DownloadPanel taskId={taskId} task={status} />}

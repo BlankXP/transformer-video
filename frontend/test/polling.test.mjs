@@ -62,3 +62,30 @@ test("polling pauses in hidden tabs and aborts when stopped", async (t) => {
   t.mock.timers.tick(3000);
   assert.equal(requests.length, 1);
 });
+
+test("navigation and visibility changes share one slow history request", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const visibility = new Visibility();
+  const requests = [];
+  let cursor = "old-page";
+  const poller = startPolling(() => new Promise(resolve => requests.push({ cursor, resolve })), 1000, visibility);
+  try {
+    t.mock.timers.tick(0);
+    cursor = "middle-page";
+    poller.refresh(true);
+    cursor = "newest-page";
+    poller.refresh(true);
+    visibility.show("hidden");
+    visibility.show("visible");
+    t.mock.timers.tick(2000);
+    assert.deepEqual(requests.map(request => request.cursor), ["old-page"]);
+
+    requests[0].resolve();
+    await Promise.resolve();
+    t.mock.timers.tick(0);
+    assert.deepEqual(requests.map(request => request.cursor), ["old-page", "newest-page"]);
+    requests[1].resolve();
+  } finally {
+    poller.stop();
+  }
+});

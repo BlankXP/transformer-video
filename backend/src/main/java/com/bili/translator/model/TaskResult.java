@@ -7,6 +7,7 @@ public class TaskResult {
     private String videoPath;
     private String srtPath;
     private String recognizedTextPath;
+    private String transcriptPath;
     private String burnedVideoPath;
     private List<SubtitleEntry> subtitles;
     private double duration;
@@ -21,6 +22,7 @@ public class TaskResult {
         videoPath = source.videoPath;
         srtPath = source.srtPath;
         recognizedTextPath = source.recognizedTextPath;
+        transcriptPath = source.transcriptPath;
         burnedVideoPath = source.burnedVideoPath;
         subtitles = source.subtitles == null ? null : source.subtitles.stream()
                 .map(entry -> entry == null ? null : new SubtitleEntry(entry)).toList();
@@ -59,6 +61,9 @@ public class TaskResult {
     public void setRecognizedTextPath(String recognizedTextPath) {
         this.recognizedTextPath = recognizedTextPath;
     }
+
+    public String getTranscriptPath() { return transcriptPath; }
+    public void setTranscriptPath(String value) { transcriptPath = value; }
 
     public String getBurnedVideoPath() {
         return burnedVideoPath;

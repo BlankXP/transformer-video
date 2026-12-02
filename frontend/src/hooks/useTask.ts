@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { TaskDetail, ProcessRequest, SubtitleEntry } from "../types";
 import { getTaskStatus, saveSubtitle, submitTask } from "../api/client";
-import { createTaskRequests, loadTaskDetail } from "./taskRequests";
+import { createTaskRequests, loadTaskDetail, saveTaskSubtitles } from "./taskRequests";
 
 export default function useTask(onError: (error: unknown) => void) {
   const [taskId, setTaskId] = useState<string | null>(null);
   const [run, setRun] = useState(0);
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
   const currentTask = useRef<string | null>(null);
   const [selection] = useState(createTaskRequests);
   const [details] = useState(createTaskRequests);
@@ -22,6 +23,7 @@ export default function useTask(onError: (error: unknown) => void) {
     setTaskId(null);
     setDetail(null);
     setLoading(false);
+    setSaving(false);
   }, [selection, details, saves]);
 
   useEffect(() => () => {
@@ -66,19 +68,19 @@ export default function useTask(onError: (error: unknown) => void) {
     showTask(id);
   }, [clearTask, showTask]);
 
-  const saveSubtitles = useCallback(async (id: string, revision: number, subtitles: SubtitleEntry[]) => {
+  const saveSubtitles = useCallback(async (id: string, revision: number, subtitles: SubtitleEntry[], onSaved: (message: string) => void) => {
     if (currentTask.current !== id) return;
     const signal = saves.begin();
+    setSaving(true);
     try {
-      const result = await saveSubtitle(id, revision, subtitles, signal);
-      if (signal.aborted) return;
-      await refreshStatus(id);
-      if (!signal.aborted) return result;
-    } catch (error) {
-      if (!signal.aborted) onError(error);
+      const result = await saveTaskSubtitles(id, revision, subtitles, signal, saveSubtitle,
+        saved => onSaved(saved.message), onError);
+      if (result && !signal.aborted) await refreshStatus(id);
+    } finally {
+      if (!signal.aborted) setSaving(false);
     }
   }, [saves, onError, refreshStatus]);
 
   const status = detail?.task_id === taskId ? detail : null;
-  return { taskId, run, status, loading, startTask, refreshStatus, selectTask, clearTask, saveSubtitles };
+  return { taskId, run, status, loading, saving, startTask, refreshStatus, selectTask, clearTask, saveSubtitles };
 }

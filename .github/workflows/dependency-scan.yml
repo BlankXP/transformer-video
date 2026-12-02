@@ -19,15 +19,47 @@ jobs:
       - name: Audit frontend lockfile
         run: npm audit --audit-level=high
         working-directory: frontend
+        env:
+          NPM_CONFIG_REGISTRY: ${{ vars.NPM_REGISTRY || 'https://registry.npmjs.org/' }}
+  build-gates:
+    name: ${{ matrix.gate }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - gate: Backend tests
+            target: backend-test
+          - gate: Frontend lockfile install
+            target: frontend-deps
+          - gate: Frontend lint and regression tests
+            target: frontend-lint
+          - gate: Frontend production build
+            target: frontend-build
+    env:
+      NPM_REGISTRY: ${{ vars.NPM_REGISTRY || 'https://registry.npmjs.org/' }}
+      MAVEN_MIRROR_URL: ${{ vars.MAVEN_MIRROR_URL || 'https://repo.maven.apache.org/maven2' }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run build gate
+        run: docker build --file backend/Dockerfile --target '${{ matrix.target }}' --build-arg NPM_REGISTRY --build-arg MAVEN_MIRROR_URL .
   image:
+    needs: build-gates
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      NPM_REGISTRY: ${{ vars.NPM_REGISTRY || 'https://registry.npmjs.org/' }}
+      MAVEN_MIRROR_URL: ${{ vars.MAVEN_MIRROR_URL || 'https://repo.maven.apache.org/maven2' }}
+      UBUNTU_APT_MIRROR: ${{ vars.UBUNTU_APT_MIRROR || 'https://azure.archive.ubuntu.com/ubuntu' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - name: Build and test runtime image
-        run: docker build --file backend/Dockerfile --tag bili-translator:scan .
+        run: docker build --file backend/Dockerfile --build-arg NPM_REGISTRY --build-arg MAVEN_MIRROR_URL --build-arg UBUNTU_APT_MIRROR --tag bili-translator:scan .
       - name: Verify Tomcat CVE-2026-133325 does not affect the runtime
         id: tomcat_vex
         run: |

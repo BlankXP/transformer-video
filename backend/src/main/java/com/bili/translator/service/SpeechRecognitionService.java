@@ -7,10 +7,8 @@ import com.alibaba.dashscope.common.ResultCallback;
 import com.bili.translator.config.AppProperties;
 import com.bili.translator.model.TaskIssue;
 import com.bili.translator.model.TaskStage;
-import com.fasterxml.jackson.core.type.TypeReference;
-import java.io.IOException;
-import java.nio.file.StandardCopyOption;
 import com.bili.translator.util.ProcessRunner;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -18,12 +16,15 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.io.FileInputStream;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
@@ -55,15 +56,15 @@ public class SpeechRecognitionService {
         recognitionCalls.shutdownNow();
     }
 
-    public record RecognitionReport(List<RecognizedItem> items, List<TaskIssue> issues) {}
+    public record RecognitionReport(List<RecognizedItem> items, List<TaskIssue> issues, boolean allSegmentsFailed) {}
 
     public RecognitionReport recognize(Path audioPath, double duration, BiConsumer<Float, String> progress) throws Exception {
         if (!Double.isFinite(duration) || duration <= 0 || duration > appProperties.getMaxVideoDuration() + 1) {
             throw new IOException("音频时长无效");
         }
         int segmentSeconds = appProperties.getAudioSegmentDuration();
-        List<AudioSegment> segments = splitSegments(detectActiveSegments(audioPath, duration), segmentSeconds);
-        if (segments.isEmpty()) return new RecognitionReport(List.of(), List.of());
+        List<AudioSegment> segments = splitSegments(activeSegments(detectSilence(audioPath, duration), duration), segmentSeconds);
+        if (segments.isEmpty()) return new RecognitionReport(List.of(), List.of(), false);
         if (appProperties.getDashscopeApiKey() == null || appProperties.getDashscopeApiKey().isBlank()) {
             throw new IllegalStateException("语音识别服务未配置");
         }
@@ -78,7 +79,7 @@ public class SpeechRecognitionService {
                 List<RecognizedItem> result = readSegment(cache);
                 if (result == null) {
                     budget.timeLeft(Duration.ofSeconds(1));
-                    result = recognizeSegment(audioPath, duration, segment, budget);
+                    result = offsetToSource(recognizeSegment(audioPath, duration, segment, budget), segment);
                     writeSegment(cache, result);
                 }
                 items.addAll(result);
@@ -91,7 +92,8 @@ public class SpeechRecognitionService {
             }
             if (progress != null) progress.accept((i + 1f) / segments.size(), "语音识别 " + (i + 1) + "/" + segments.size());
         }
-        return new RecognitionReport(List.copyOf(items), List.copyOf(issues));
+        items.sort(Comparator.comparingDouble(RecognizedItem::getStartTime).thenComparingDouble(RecognizedItem::getEndTime));
+        return new RecognitionReport(List.copyOf(items), List.copyOf(issues), issues.size() == segments.size());
     }
 
     static List<AudioSegment> splitSegments(List<AudioSegment> segments, int maximumSeconds) {
@@ -105,15 +107,16 @@ public class SpeechRecognitionService {
         return bounded;
     }
 
-    private List<RecognizedItem> recognizeSegment(Path audio, double duration, AudioSegment segment,
-                                                    ExternalCallBudget budget) throws Exception {
+    List<RecognizedItem> recognizeSegment(Path audio, double duration, AudioSegment segment,
+                                          ExternalCallBudget budget) throws Exception {
         boolean complete = segment.start == 0 && segment.end == duration;
         Path input = complete ? audio : Files.createTempFile(audio.getParent(), "asr-cut-", ".wav");
         try {
             if (!complete) {
                 var cut = ProcessRunner.run(List.of("ffmpeg", "-nostdin", "-y", "-protocol_whitelist", "file,pipe",
                         "-ss", Double.toString(segment.start), "-i", audio.toString(),
-                        "-t", Double.toString(segment.end - segment.start), "-ar", "16000", "-ac", "1", input.toString()),
+                        "-t", Double.toString(Math.min(segment.end - segment.start, appProperties.getAudioSegmentDuration())),
+                        "-ar", "16000", "-ac", "1", input.toString()),
                         budget.timeLeft(Duration.ofSeconds(120)));
                 if (!cut.isSuccess() || Files.size(input) == 0) throw new IOException("音频分段失败");
             }
@@ -122,10 +125,6 @@ public class SpeechRecognitionService {
                 result = callRecognitionApi(input, budget);
             } catch (IOException e) {
                 result = callRecognitionApi(input, budget);
-            }
-            for (RecognizedItem item : result) {
-                item.setStartTime(item.getStartTime() + segment.start);
-                item.setEndTime(item.getEndTime() + segment.start);
             }
             return result;
         } finally {
@@ -137,6 +136,22 @@ public class SpeechRecognitionService {
                 }
             }
         }
+    }
+
+    private static List<RecognizedItem> offsetToSource(List<RecognizedItem> items, AudioSegment segment) throws IOException {
+        var shifted = new ArrayList<RecognizedItem>();
+        for (RecognizedItem item : items) {
+            if (item.getText() == null || item.getText().isBlank()) continue;
+            double start = Math.max(segment.start, segment.start + item.getStartTime());
+            double end = Math.min(segment.end, segment.start + item.getEndTime());
+            if (!Double.isFinite(item.getStartTime()) || !Double.isFinite(item.getEndTime()) || end <= start) {
+                throw new IOException("识别服务返回了无效的字幕时间");
+            }
+            item.setStartTime(start);
+            item.setEndTime(end);
+            shifted.add(item);
+        }
+        return shifted;
     }
 
     private List<RecognizedItem> readSegment(Path path) {
@@ -158,14 +173,7 @@ public class SpeechRecognitionService {
         }
     }
 
-    private List<AudioSegment> detectActiveSegments(Path audioPath, double totalDuration) {
-        List<double[]> silenceRanges = detectSilence(audioPath, totalDuration);
-        if (silenceRanges.isEmpty()) {
-            List<AudioSegment> segments = new ArrayList<>();
-            segments.add(new AudioSegment(0, totalDuration));
-            return segments;
-        }
-
+    static List<AudioSegment> activeSegments(List<double[]> silenceRanges, double totalDuration) {
         List<AudioSegment> activeSegments = new ArrayList<>();
         double prevEnd = 0;
 
@@ -176,26 +184,18 @@ public class SpeechRecognitionService {
             if (silenceStart > prevEnd + 0.05) {
                 activeSegments.add(new AudioSegment(prevEnd, silenceStart));
             }
-            prevEnd = silenceEnd;
+            prevEnd = Math.max(prevEnd, silenceEnd);
         }
 
-        if (prevEnd < totalDuration - 0.05) {
+        if (silenceRanges.isEmpty() || prevEnd < totalDuration - 0.05) {
             activeSegments.add(new AudioSegment(prevEnd, totalDuration));
         }
-
-        for (AudioSegment seg : activeSegments) {
-            log.info("有声音片段: start={}s, end={}s, duration={}s",
-                String.format("%.2f", seg.start),
-                String.format("%.2f", seg.end),
-                String.format("%.2f", seg.end - seg.start));
-        }
-
         return activeSegments;
     }
 
-    private List<double[]> detectSilence(Path audioPath, double totalDuration) {
+    List<double[]> detectSilence(Path audioPath, double totalDuration) throws InterruptedException {
         List<double[]> silenceRanges = new ArrayList<>();
-        double silenceDuration = Math.min(30, Math.max(0.05, totalDuration - 0.05));
+        double silenceDuration = Math.min(30, totalDuration * 0.99);
         double noiseDb = -50;
 
         try {
@@ -230,7 +230,7 @@ public class SpeechRecognitionService {
             }
 
             log.info("检测到{}个静音区间", silenceRanges.size());
-        } catch (FileManager.DiskBudgetExceeded e) {
+        } catch (FileManager.DiskBudgetExceeded | InterruptedException e) {
             throw e;
         } catch (Exception e) {
             log.warn("静音检测失败，将按完整音频处理: {}", e.getClass().getSimpleName());

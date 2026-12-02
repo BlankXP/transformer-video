@@ -10,7 +10,6 @@ import com.bili.translator.model.TaskPage;
 import com.bili.translator.model.TaskProgress;
 import com.bili.translator.model.TaskResult;
 import com.bili.translator.model.TaskStatus;
-import com.bili.translator.model.TaskSummary;
 import com.bili.translator.service.FileManager;
 import com.bili.translator.service.SubtitleGenerator;
 import org.slf4j.Logger;
@@ -121,11 +120,9 @@ public class PipelineProcessor {
             Path dir = files.getTaskDir(taskId);
             long nextRevision = revision + 1;
             Path srt = dir.resolve("subtitles-v" + nextRevision + ".srt");
-            String previousSrt = result.getSrtPath();
-            String previousBurn = result.getBurnedVideoPath();
-
             var steps = TaskCheckpoints.recorded(result);
             steps.remove(BURNING_SUBTITLE);
+            if (steps.contains(TRANSLATING)) steps.add(GENERATING_SUBTITLE);
             TaskCheckpoints.writeSteps(result, steps);
             result.setSubtitles(entries.stream().map(SubtitleEntry::new).toList());
             result.setSubtitleRevision(nextRevision);
@@ -141,6 +138,7 @@ public class PipelineProcessor {
             try {
                 files.checkDiskBudget(taskId);
                 subtitles.generateSrt(result.getSubtitles(), srt, true);
+                if (!isNonempty(srt)) throw new IOException("字幕文件缺失或为空");
                 files.checkDiskBudget(taskId);
                 store.save(task);
             } catch (Exception e) {
@@ -148,8 +146,6 @@ public class PipelineProcessor {
                 log.error("字幕写盘失败: task={}, type={}", taskId, e.getClass().getSimpleName());
                 throw new TaskStorageException("字幕保存失败，请稍后重试", e);
             }
-            removeOldArtifact(dir, previousSrt, srt);
-            removeOldArtifact(dir, previousBurn, null);
             return true;
         }
     }
@@ -157,7 +153,7 @@ public class PipelineProcessor {
     public boolean deleteTask(String taskId) {
         synchronized (lifecycleLock) {
             if (running.contains(taskId)) throw new IllegalStateException("任务正在处理中，请等待完成后再删除");
-            if (store.progress(taskId) == null) return false;
+            if (store.progress(taskId) == null && !files.isDeletionPending(taskId)) return false;
             try {
                 files.markForDeletion(taskId);
             } catch (IOException e) {
@@ -178,16 +174,16 @@ public class PipelineProcessor {
     public void cleanupExpiredTasks() {
         int retentionHours = Math.max(1, properties.getTaskRetentionHours());
         long cutoff = System.currentTimeMillis() - retentionHours * 3600_000L;
-        for (String id : store.createdBefore(cutoff)) {
-            try {
-                if (deleteTask(id)) log.info("已清理过期任务: {}", id);
-            } catch (TaskStorageException e) {
-                log.warn("任务清理待重试: {}", id, e);
-            } catch (IllegalStateException e) {
-                log.debug("任务在清理时正在运行，跳过: {}", id);
-            }
-        }
         synchronized (lifecycleLock) {
+            for (String id : store.createdBefore(cutoff)) {
+                try {
+                    if (deleteTask(id)) log.info("已清理过期任务: {}", id);
+                } catch (TaskStorageException e) {
+                    log.warn("任务清理待重试: {}", id, e);
+                } catch (IllegalStateException e) {
+                    log.debug("任务在清理时正在运行，跳过: {}", id);
+                }
+            }
             files.cleanupOrphanDirs(store.taskIds(), retentionHours);
         }
     }
@@ -195,7 +191,6 @@ public class PipelineProcessor {
     public TaskProgress progress(String taskId) { return store.progress(taskId); }
     public TaskProgress findByUrl(String url) { return store.findByUrl(url); }
     public TaskDetail detail(String taskId) { return store.detail(taskId); }
-    public List<TaskSummary> listSummaries() { return store.summaries(); }
     public TaskPage listPage(int limit, String cursor) { return store.page(limit, cursor); }
     public Path artifact(String taskId, TaskArtifact kind) { return store.artifact(taskId, kind); }
 

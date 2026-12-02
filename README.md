@@ -67,10 +67,11 @@
 |------|------|------|
 | POST | `/api/auth/login` | 登录，返回 JWT |
 | POST | `/api/video/process` | 提交处理任务（URL + 目标语言） |
-| GET | `/api/video/tasks` | 任务历史列表 |
+| GET | `/api/video/tasks` | 兼容旧客户端的历史摘要数组，最多返回最新 100 项 |
+| GET | `/api/video/tasks/page?limit=20&cursor=` | 历史摘要分页，返回 `items` 和 `next_cursor`，每页 1 至 100 项。首请求省略 `cursor` |
 | GET | `/api/video/find?url=` | 查询 URL 是否已处理过 |
 | GET | `/api/video/{taskId}/status` | 查询任务状态 |
-| POST | `/api/video/{taskId}/retry` | 重试失败任务 |
+| POST | `/api/video/{taskId}/retry` | 重试失败或部分完成的任务，复用已提交的阶段和识别片段 |
 | DELETE | `/api/video/{taskId}` | 删除任务 |
 | GET | `/api/video/{taskId}/stream` | 视频预览（支持 Range）。**免登录**：`<video>` 标签无法附加请求头，靠 122 bit UUID 不可枚举兜底 |
 | POST | `/api/download-ticket` | 申请一次性下载票据（需登录），body：`{"task_id","kind"}`，kind 取 `video/burned/srt/txt` |
@@ -95,7 +96,7 @@ cp .env.example .env          # 填入 DASHSCOPE_API_KEY、AUTH_PASSWORD、JWT_S
 mvn spring-boot:run           # 默认端口 8000
 
 cd frontend
-npm install
+npm ci
 npm run dev                   # 默认代理 /api、/ws 到 http://localhost:8000
 ```
 
@@ -104,11 +105,11 @@ npm run dev                   # 默认代理 /api、/ws 到 http://localhost:800
 ### 本地验证单 jar（模拟线上形态）
 
 ```bash
-cd frontend && npm run build
+cd frontend && npm ci && npm run lint -- --max-warnings=0 && npm test && npm run build
 mkdir -p ../backend/src/main/resources/static
 cp -r dist/* ../backend/src/main/resources/static/
 
-cd ../backend && mvn package -DskipTests
+cd ../backend && mvn package
 java -jar target/bili-translator-0.0.1-SNAPSHOT.jar   # 访问 http://localhost:8000
 ```
 
@@ -140,11 +141,30 @@ APP_UID="$(id -u)" APP_GID="$(id -g)" docker compose up -d --build
 > 因此构建上下文必须是仓库根目录（已在 `docker-compose.yml` 中配好），
 > 不要单独在 `backend/` 下 `docker build`。
 
+GitHub Actions 分别运行后端测试、前端锁文件安装、前端 lint 和回归测试、前端生产构建。镜像构建和扫描依赖这些门禁，直接构建 Dockerfile 时也会运行测试和 lint。
+
+| 构建参数 | 默认值 |
+|-----------|--------|
+| `NPM_REGISTRY` | `https://registry.npmjs.org/` |
+| `MAVEN_MIRROR_URL` | `https://repo.maven.apache.org/maven2` |
+| `UBUNTU_APT_MIRROR` | `https://azure.archive.ubuntu.com/ubuntu`（Ubuntu amd64 软件包源） |
+
+直接构建时用 `--build-arg` 覆盖，Compose 从构建环境读取同名变量，GitHub Actions 从仓库变量读取。npm 安装继续使用锁文件校验依赖完整性。
+
 已有部署升级前，确认容器用户对现有 `backend/temp` 及任务文件有读写权限。Compose 保留原挂载位置，默认容器 UID/GID 为 `10001:10001`。运行中的就绪状态由 `/actuator/health/readiness` 检查。
 
 公网部署可配置 `MEDIA_DOWNLOAD_PROXY`，将下载交给受信任的出口代理。部署侧同时限制下载进程的直接外连，并由出口代理限制解析后地址、私网、链路本地与保留地址。磁盘监控有采样间隔，要求严格硬限制时使用卷配额。
 
-任务失败时保留已经生成的文件。任务列表将缺失识别、翻译或烧录的任务显示为“部分完成”，可以重试剩余工作。识别结果为空且没有识别异常时显示“无可用语音”，原视频仍可下载。字幕保存需要当前版本，修改后可重试生成新版本的烧录视频。
+## 任务恢复与历史分页
+
+任务失败时保留已发布的文件。仍有可用结果的任务会列出缺失的识别时段、待补的翻译或烧录阶段，并可重试剩余工作。所有识别片段失败时可重试识别。识别结果为空且没有异常时显示“无可用语音”，原视频仍可下载。字幕保存需要当前版本，修改后可重试烧录新版本。
+
+历史接口本地测量使用同一批 5,000 条合成任务（含相同创建时间），以 Java 17 将后端查询结果序列化为未压缩 JSON。预热 100 次后取 200 次的中位耗时，测量范围包含列表生成和序列化。
+
+| 响应 | JSON 大小 | 中位耗时 |
+|------|----------:|---------:|
+| 旧版全量查询 | 1,830,001 字节 | 3.575 毫秒 |
+| 游标分页（20 项） | 7,398 字节 | 0.066 毫秒 |
 
 ## 环境变量
 
