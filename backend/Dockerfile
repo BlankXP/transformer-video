@@ -33,7 +33,7 @@ FROM eclipse-temurin:17.0.21.1_2-jre-noble@sha256:01fbc1a9e611a4a5e40655d434de86
 ARG UBUNTU_APT_MIRROR=https://azure.archive.ubuntu.com/ubuntu
 # Use the Azure Ubuntu archive for amd64 and HTTPS for all Ubuntu sources.
 RUN sed -E -i \
-    -e "s#^URIs: https?://(archive|security)\\.ubuntu\\.com/ubuntu/?$#URIs: ${UBUNTU_APT_MIRROR%/}/#" \
+    -e 's#^URIs: https?://(archive|security)\.ubuntu\.com/ubuntu/?$#URIs: '"${UBUNTU_APT_MIRROR%/}"'/#' \
     -e 's#^URIs: http://#URIs: https://#' \
     /etc/apt/sources.list.d/ubuntu.sources \
     && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=15 update --error-on=any \
