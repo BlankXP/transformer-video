@@ -12,7 +12,7 @@ export default defineConfig({
     proxy: {
       '/api': {
         target: devProxyTarget,
-        changeOrigin: true,
+        changeOrigin: false,
       },
       '/ws': {
         target: devProxyWsTarget,

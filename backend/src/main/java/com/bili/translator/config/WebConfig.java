@@ -4,6 +4,8 @@ import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.core.task.AsyncTaskExecutor;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.CacheControl;
@@ -12,6 +14,7 @@ import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import org.springframework.web.filter.CorsFilter;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+import org.springframework.web.servlet.config.annotation.AsyncSupportConfigurer;
 import org.springframework.web.servlet.resource.PathResourceResolver;
 
 import java.io.IOException;
@@ -23,9 +26,16 @@ import java.util.concurrent.TimeUnit;
 public class WebConfig implements WebMvcConfigurer {
 
     private final AppProperties appProperties;
+    private final AsyncTaskExecutor mediaResponses;
 
-    public WebConfig(AppProperties appProperties) {
+    public WebConfig(AppProperties appProperties, @Qualifier("mediaResponseExecutor") AsyncTaskExecutor mediaResponses) {
         this.appProperties = appProperties;
+        this.mediaResponses = mediaResponses;
+    }
+
+    @Override
+    public void configureAsyncSupport(AsyncSupportConfigurer configurer) {
+        configurer.setTaskExecutor(mediaResponses).setDefaultTimeout(360_000);
     }
 
     @Bean
@@ -46,12 +56,13 @@ public class WebConfig implements WebMvcConfigurer {
         source.registerCorsConfiguration("/**", config);
 
         FilterRegistrationBean<CorsFilter> bean = new FilterRegistrationBean<>(new CorsFilter(source));
-        bean.setOrder(Ordered.HIGHEST_PRECEDENCE);
+        // 先应用受信任的转发头，再比较外部 URL 与 Origin。
+        bean.setOrder(Ordered.HIGHEST_PRECEDENCE + 10);
         return bean;
     }
 
     /** 逗号分隔的来源列表，空串与空白项都会被丢掉 */
-    private static List<String> parseOrigins(String raw) {
+    static List<String> parseOrigins(String raw) {
         if (raw == null || raw.isBlank()) {
             return List.of();
         }

@@ -1,6 +1,15 @@
 package com.bili.translator.model;
 
 public class SubtitleEntry {
+    public SubtitleEntry() {}
+
+    public SubtitleEntry(SubtitleEntry source) {
+        index = source.index;
+        startTime = source.startTime;
+        endTime = source.endTime;
+        sourceText = source.sourceText;
+        translatedText = source.translatedText;
+    }
 
     private int index;
     private String startTime;

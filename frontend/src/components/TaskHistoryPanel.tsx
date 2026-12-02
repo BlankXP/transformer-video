@@ -1,181 +1,140 @@
-import { useState, useEffect, useCallback } from "react";
-import { listTasks, retryTask, deleteTask } from "../api/client";
-import type { TaskSummary, TaskStage } from "../types";
-
-const STAGE_LABELS: Record<string, string> = {
-  downloading: "下载视频",
-  extracting_audio: "提取音频",
-  recognizing: "语音识别",
-  translating: "翻译字幕",
-  generating_subtitle: "生成字幕",
-  burning_subtitle: "烧录字幕",
-  completed: "已完成",
-  failed: "失败",
-};
-
-function formatTime(ts?: number): string {
-  if (!ts) return "-";
-  return new Date(ts).toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function getStageColor(stage: TaskStage | string): string {
-  if (stage === "completed") return "text-green-600 bg-green-50";
-  if (stage === "failed") return "text-red-600 bg-red-50";
-  return "text-blue-600 bg-blue-50";
-}
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AuthError, deleteTask, listTaskPage, retryTask } from "../api/client";
+import { startPolling } from "../hooks/polling";
+import { createTaskRequests } from "../hooks/taskRequests";
+import type { TaskPage } from "../types";
+import TaskHistoryRow from "./TaskHistoryRow";
 
 interface Props {
-  authenticated: boolean;
+  selectedTaskId: string | null;
   onTaskSelect: (taskId: string) => void;
   onRetry: (taskId: string) => void;
   onDelete: (taskId: string) => void;
-  /** 操作失败原因冒泡到全局 toast，保留后端 409「任务正在处理中」等具体文案 */
-  onError: (message: string) => void;
+  onError: (error: unknown) => void;
 }
 
-function TaskHistoryPanel({ authenticated, onTaskSelect, onRetry, onDelete, onError }: Props) {
-  const [tasks, setTasks] = useState<TaskSummary[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [retrying, setRetrying] = useState<string | null>(null);
-  const [deleting, setDeleting] = useState<string | null>(null);
+type Action = "retry" | "delete";
 
-  const fetchTasks = useCallback(async () => {
-    if (!authenticated) return;
-    setLoading(true);
+function TaskHistoryPanel({ selectedTaskId, onTaskSelect, onRetry, onDelete, onError }: Props) {
+  const [cursors, setCursors] = useState<(string | null)[]>([null]);
+  const cursor = cursors[cursors.length - 1];
+  const [loaded, setLoaded] = useState<{ cursor: string | null; page: TaskPage } | null>(null);
+  const [failure, setFailure] = useState<{ cursor: string | null; message: string } | null>(null);
+  const [fetching, setFetching] = useState(false);
+  const [pending, setPending] = useState<{ taskId: string; action: Action } | null>(null);
+  const [actions] = useState(createTaskRequests);
+  const poller = useRef<ReturnType<typeof startPolling> | null>(null);
+
+  const fetchPage = useCallback(async (signal: AbortSignal) => {
+    setFetching(true);
     try {
-      const data = await listTasks();
-      setTasks(data);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "任务列表加载失败");
+      const page = await listTaskPage(cursor, signal);
+      if (signal.aborted) return false;
+      setLoaded({ cursor, page });
+      setFailure(null);
+    } catch (error) {
+      if (signal.aborted) return false;
+      setFailure({ cursor, message: error instanceof Error ? error.message : "任务列表加载失败" });
+      if (error instanceof AuthError) {
+        onError(error);
+        return false;
+      }
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setFetching(false);
     }
-  }, [authenticated]);
+  }, [cursor, onError]);
 
-  // 页面隐藏时暂停轮询，切回时立即补一次，避免后台标签页白白拉任务列表
   useEffect(() => {
-    fetchTasks();
-
-    const tick = () => {
-      if (document.visibilityState === "visible") {
-        fetchTasks();
-      }
-    };
-    const interval = window.setInterval(tick, 10000);
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        fetchTasks();
-      }
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-
+    const current = startPolling(fetchPage, 10000);
+    poller.current = current;
     return () => {
-      window.clearInterval(interval);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
+      current.stop();
+      poller.current = null;
     };
-  }, [fetchTasks]);
+  }, [fetchPage]);
 
-  const handleRetry = async (taskId: string) => {
-    setRetrying(taskId);
+  useEffect(() => () => actions.cancel(), [actions]);
+
+  async function runAction(taskId: string, action: Action) {
+    if (action === "delete" && !confirm("确定删除该任务？删除后不可恢复。")) return;
+    const signal = actions.begin();
+    setPending({ taskId, action });
     try {
-      await retryTask(taskId);
-      onRetry(taskId);
-      await fetchTasks();
-    } catch (e: unknown) {
-      onError(e instanceof Error ? e.message : "重试失败");
+      if (action === "retry") {
+        await retryTask(taskId, signal);
+        if (!signal.aborted) onRetry(taskId);
+      } else {
+        await deleteTask(taskId, signal);
+        if (!signal.aborted) onDelete(taskId);
+      }
+      if (!signal.aborted) poller.current?.refresh(true);
+    } catch (error) {
+      if (!signal.aborted) onError(error);
     } finally {
-      setRetrying(null);
+      if (!signal.aborted) setPending(null);
     }
-  };
+  }
 
-  const handleDelete = async (taskId: string) => {
-    if (!confirm("确定删除该任务？删除后不可恢复。")) return;
-    setDeleting(taskId);
-    try {
-      await deleteTask(taskId);
-      onDelete(taskId);
-      await fetchTasks();
-    } catch (e: unknown) {
-      onError(e instanceof Error ? e.message : "删除失败");
-    } finally {
-      setDeleting(null);
-    }
-  };
-
-  if (!authenticated) return null;
+  const page = loaded?.cursor === cursor ? loaded.page : null;
+  const error = failure?.cursor === cursor ? failure.message : null;
+  const nextCursor = page?.next_cursor;
 
   return (
-    <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
+    <section className="bg-white rounded-xl shadow-sm border border-gray-200 p-6" aria-label="历史任务">
       <div className="flex items-center justify-between mb-4">
         <h3 className="text-sm font-semibold text-gray-700">历史任务</h3>
         <button
-          onClick={fetchTasks}
-          disabled={loading}
-          className="text-xs text-blue-600 hover:text-blue-700 disabled:text-gray-400 transition"
+          type="button"
+          onClick={() => poller.current?.refresh()}
+          disabled={fetching}
+          className="text-xs text-blue-700 hover:text-blue-800 disabled:text-gray-500"
         >
-          {loading ? "加载中..." : "刷新"}
+          刷新
         </button>
       </div>
-      {error && (
-        <p className="text-xs text-red-500 bg-red-50 rounded px-2 py-1.5 mb-3">{error}</p>
+      {error && <p className="mb-3 rounded bg-red-50 p-2 text-xs text-red-700" role="alert">{error}</p>}
+      {!page && !error && <p className="py-4 text-center text-sm text-gray-600" role="status">正在加载任务...</p>}
+      {page && (
+        page.items.length === 0 ? <p className="py-4 text-center text-sm text-gray-600">本页暂无任务</p> :
+          <ul className="space-y-2 max-h-[400px] overflow-y-auto" aria-busy={fetching}>
+            {page.items.map(task => (
+              <TaskHistoryRow
+                key={task.task_id}
+                task={task}
+                selected={task.task_id === selectedTaskId}
+                action={pending?.taskId === task.task_id ? pending.action : null}
+                actionsDisabled={pending !== null}
+                onSelect={() => onTaskSelect(task.task_id)}
+                onRetry={() => void runAction(task.task_id, "retry")}
+                onDelete={() => void runAction(task.task_id, "delete")}
+              />
+            ))}
+          </ul>
       )}
-      {tasks.length === 0 ? (
-        <p className="text-gray-400 text-sm text-center py-4">暂无历史任务</p>
-      ) : (
-        <div className="space-y-2 max-h-[400px] overflow-y-auto">
-          {tasks.map((task) => (
-            <div
-              key={task.task_id}
-              className="flex items-center justify-between p-3 rounded-lg border border-gray-100 hover:bg-gray-50 transition"
-            >
-              <div
-                className="flex-1 min-w-0 cursor-pointer"
-                onClick={() => onTaskSelect(task.task_id)}
-              >
-                <div className="flex items-center gap-2">
-                  <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${getStageColor(task.stage)}`}>
-                    {STAGE_LABELS[task.stage] || task.stage}
-                  </span>
-                  <span className="text-xs text-gray-400">{formatTime(task.created_at)}</span>
-                </div>
-                <p className="text-sm text-gray-700 truncate mt-1">
-                  {task.url || task.task_id}
-                </p>
-                {task.stage === "failed" && task.message && (
-                  <p className="text-xs text-red-500 truncate mt-0.5">{task.message}</p>
-                )}
-              </div>
-              <div className="flex items-center gap-2 ml-3">
-                {task.stage === "failed" && (
-                  <button
-                    onClick={() => handleRetry(task.task_id)}
-                    disabled={retrying === task.task_id}
-                    className="text-xs px-3 py-1.5 bg-orange-500 text-white rounded-lg hover:bg-orange-600 disabled:bg-gray-300 transition whitespace-nowrap"
-                  >
-                    {retrying === task.task_id ? "重试中..." : "重试"}
-                  </button>
-                )}
-                <button
-                  onClick={() => handleDelete(task.task_id)}
-                  disabled={deleting === task.task_id}
-                  className="text-xs px-3 py-1.5 bg-gray-200 text-gray-600 rounded-lg hover:bg-red-500 hover:text-white disabled:bg-gray-300 transition whitespace-nowrap"
-                >
-                  {deleting === task.task_id ? "删除中..." : "删除"}
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
+      {(cursors.length > 1 || nextCursor) && (
+        <nav className="mt-4 flex items-center justify-between text-sm" aria-label="历史任务分页">
+          <button
+            type="button"
+            disabled={cursors.length === 1}
+            onClick={() => setCursors(current => current.slice(0, -1))}
+            className="rounded px-3 py-1 text-blue-700 disabled:text-gray-500"
+          >
+            上一页
+          </button>
+          <span className="text-gray-600" aria-live="polite">第 {cursors.length} 页</span>
+          <button
+            type="button"
+            disabled={!nextCursor}
+            onClick={() => {
+              if (nextCursor) setCursors(current => [...current, nextCursor]);
+            }}
+            className="rounded px-3 py-1 text-blue-700 disabled:text-gray-500"
+          >
+            下一页
+          </button>
+        </nav>
       )}
-    </div>
+    </section>
   );
 }
 

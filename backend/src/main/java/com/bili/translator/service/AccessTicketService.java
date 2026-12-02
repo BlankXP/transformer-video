@@ -1,8 +1,9 @@
 package com.bili.translator.service;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import com.bili.translator.model.TaskArtifact;
 import org.springframework.stereotype.Service;
+
+import java.nio.file.Path;
 
 import java.util.Map;
 import java.util.UUID;
@@ -20,7 +21,6 @@ import java.util.concurrent.ConcurrentHashMap;
 @Service
 public class AccessTicketService {
 
-    private static final Logger log = LoggerFactory.getLogger(AccessTicketService.class);
 
     /** 票据有效期：只够浏览器发起一次下载 */
     private static final long TTL_MILLIS = 120_000L;
@@ -30,14 +30,14 @@ public class AccessTicketService {
 
     private final Map<String, Ticket> tickets = new ConcurrentHashMap<>();
 
-    public record Ticket(String path, String filename, String contentType, long expiresAt) {
+    public record Ticket(String taskId, TaskArtifact kind, Path path, long expiresAt) {
     }
 
     /** 申请票据，返回不可枚举的票据 ID */
-    public String issue(String path, String filename, String contentType) {
+    public String issue(String taskId, TaskArtifact kind, Path path) {
         purgeIfNeeded();
         String id = UUID.randomUUID().toString();
-        tickets.put(id, new Ticket(path, filename, contentType, System.currentTimeMillis() + TTL_MILLIS));
+        tickets.put(id, new Ticket(taskId, kind, path, System.currentTimeMillis() + TTL_MILLIS));
         return id;
     }
 
@@ -55,7 +55,6 @@ public class AccessTicketService {
             return null;
         }
         if (ticket.expiresAt() < System.currentTimeMillis()) {
-            log.debug("下载票据已过期: {}", id);
             return null;
         }
         return ticket;

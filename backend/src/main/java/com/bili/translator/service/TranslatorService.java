@@ -1,15 +1,11 @@
 package com.bili.translator.service;
 
-import com.alibaba.dashscope.aigc.generation.Generation;
-import com.alibaba.dashscope.aigc.generation.GenerationParam;
-import com.alibaba.dashscope.aigc.generation.GenerationResult;
-import com.alibaba.dashscope.common.Message;
-import com.alibaba.dashscope.common.Role;
 import com.bili.translator.config.AppProperties;
+import com.bili.translator.model.SubtitleEntry;
+import com.bili.translator.model.TaskIssue;
+import com.bili.translator.model.TaskStage;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -19,272 +15,214 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.regex.Matcher;
 
 @Service
 public class TranslatorService {
-
     private static final Logger log = LoggerFactory.getLogger(TranslatorService.class);
-
-    private final AppProperties appProperties;
     private static final int BATCH_SIZE = 50;
-    private final OkHttpClient httpClient;
-    private final ObjectMapper objectMapper;
+    private static final int MAX_BATCH_CHARS = 20_000;
+    private static final int MAX_RESPONSE_BYTES = 512 * 1024;
+    private static final MediaType JSON = MediaType.get("application/json");
+    private final AppProperties properties;
+    private final OkHttpClient httpClient = new OkHttpClient.Builder().connectTimeout(Duration.ofSeconds(15))
+            .callTimeout(Duration.ofSeconds(60)).retryOnConnectionFailure(false).followRedirects(false).build();
+    private final ObjectMapper mapper = new ObjectMapper();
 
-    public TranslatorService(AppProperties appProperties) {
-        this.appProperties = appProperties;
-        this.httpClient = new OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .build();
-        this.objectMapper = new ObjectMapper();
+    public TranslatorService(AppProperties properties) {
+        this.properties = properties;
     }
 
-    /**
-     * 批量翻译字幕，将字幕按批次发送给大模型进行翻译
-     */
-    public List<TranslatedItem> translate(List<SpeechRecognitionService.RecognizedItem> subtitles,
-                                           String targetLanguage,
-                                           BiConsumer<Float, String> progressCallback) throws Exception {
-        List<Integer> nonEmptyIndices = new ArrayList<>();
-        List<SpeechRecognitionService.RecognizedItem> nonEmptyItems = new ArrayList<>();
-        for (int i = 0; i < subtitles.size(); i++) {
-            String text = subtitles.get(i).getText();
-            if (text != null && !text.isBlank()) {
-                nonEmptyIndices.add(i);
-                nonEmptyItems.add(subtitles.get(i));
+    public record TranslationReport(List<TranslatedItem> items, List<TaskIssue> issues) {}
+    private record Cue(String start, String end, String text) {}
+
+    public TranslationReport translate(List<SpeechRecognitionService.RecognizedItem> items, String targetLanguage,
+                                       List<SubtitleEntry> previous, BiConsumer<Float, String> progress)
+            throws InterruptedException {
+        Map<Cue, String> translations = new HashMap<>();
+        if (previous != null) {
+            for (SubtitleEntry entry : previous) {
+                if (entry.getTranslatedText() != null && !entry.getTranslatedText().isBlank()) {
+                    translations.put(new Cue(entry.getStartTime(), entry.getEndTime(), entry.getSourceText()), entry.getTranslatedText());
+                }
             }
         }
+        List<SpeechRecognitionService.RecognizedItem> pending = items.stream()
+                .filter(item -> item.getText() != null && !item.getText().isBlank()
+                        && item.getText().length() <= 4_000 && !translations.containsKey(cue(item)))
+                .toList();
+        var budget = new ExternalCallBudget(Duration.ofMinutes(20), 120);
+        boolean primaryAvailable = configured(properties.getDashscopeApiKey());
+        boolean fallbackAvailable = configured(properties.getOpenrouterApiKey());
+        String failureCode = "translation_unavailable";
 
-        int skipped = subtitles.size() - nonEmptyItems.size();
-        if (skipped > 0) {
-            log.info("跳过{}条空内容字幕，实际翻译{}条", skipped, nonEmptyItems.size());
-        }
-
-        List<TranslatedItem> results = new ArrayList<>(subtitles.size());
-        for (int i = 0; i < subtitles.size(); i++) {
-            results.add(null);
-        }
-
-        if (nonEmptyItems.isEmpty()) {
-            log.info("所有字幕内容为空，无需翻译");
-            for (int i = 0; i < subtitles.size(); i++) {
-                results.set(i, new TranslatedItem("", "", subtitles.get(i).getStartTime(), subtitles.get(i).getEndTime()));
+        for (int i = 0; i < pending.size() && (primaryAvailable || fallbackAvailable); ) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            int end = i;
+            int characters = 0;
+            while (end < pending.size() && end - i < BATCH_SIZE
+                    && characters + pending.get(end).getText().length() <= MAX_BATCH_CHARS) {
+                characters += pending.get(end++).getText().length();
             }
-            return results;
-        }
-
-        int totalBatches = (nonEmptyItems.size() + BATCH_SIZE - 1) / BATCH_SIZE;
-        log.info("开始翻译字幕: 共{}条(非空), 分{}批, 自动检测→{}", nonEmptyItems.size(), totalBatches, targetLanguage);
-
-        for (int i = 0; i < nonEmptyItems.size(); i += BATCH_SIZE) {
-            int end = Math.min(i + BATCH_SIZE, nonEmptyItems.size());
-            List<SpeechRecognitionService.RecognizedItem> batch = nonEmptyItems.subList(i, end);
-            int batchNum = i / BATCH_SIZE + 1;
-
-            List<String> translatedTexts;
+            List<SpeechRecognitionService.RecognizedItem> batch = pending.subList(i, end);
             try {
-                translatedTexts = translateBatch(batch, targetLanguage);
-            } catch (Exception e) {
-                log.warn("第{}批翻译失败，尝试拆分为更小批次重试: {}", batchNum, e.getMessage());
-                translatedTexts = translateWithSubBatches(batch, targetLanguage, batchNum);
-            }
-
-            for (int j = 0; j < batch.size(); j++) {
-                SpeechRecognitionService.RecognizedItem sub = batch.get(j);
-                String translated = j < translatedTexts.size() ? translatedTexts.get(j) : "";
-                int originalIndex = nonEmptyIndices.get(i + j);
-                results.set(originalIndex, new TranslatedItem(sub.getText(), translated, sub.getStartTime(), sub.getEndTime()));
-            }
-
-            log.info("第{}/{}批翻译完成, 本批{}条", batchNum, totalBatches, batch.size());
-
-            if (progressCallback != null) {
-                progressCallback.accept((float) batchNum / totalBatches, "翻译进度 " + batchNum + "/" + totalBatches);
-            }
-        }
-
-        for (int i = 0; i < subtitles.size(); i++) {
-            if (results.get(i) == null) {
-                SpeechRecognitionService.RecognizedItem sub = subtitles.get(i);
-                results.set(i, new TranslatedItem(sub.getText(), "", sub.getStartTime(), sub.getEndTime()));
-            }
-        }
-
-        log.info("字幕翻译全部完成, 共{}条(其中{}条为空内容跳过翻译)", results.size(), skipped);
-        return results;
-    }
-
-    /**
-     * 翻译一批字幕，将字幕编号后拼接为提示词发送给模型
-     */
-    private List<String> translateBatch(List<SpeechRecognitionService.RecognizedItem> batch,
-                                         String targetLanguage) throws Exception {
-        StringBuilder numberedText = new StringBuilder();
-        for (int i = 0; i < batch.size(); i++) {
-            numberedText.append("[").append(i + 1).append("] ").append(batch.get(i).getText()).append("\n");
-        }
-
-        String prompt = String.format(
-            "请将以下字幕文本翻译为%s，自动识别源语言（可能包含多种语言），保持原文的语义和语气。每行一个字幕，保持编号格式（[编号] 翻译内容），严格一一对应，不要添加额外解释：\n\n%s",
-            targetLanguage, numberedText.toString()
-        );
-
-        for (int attempt = 0; attempt < 3; attempt++) {
-            try {
-                return callQwenApi(prompt, batch.size());
-            } catch (Exception e) {
-                log.warn("翻译第{}次尝试失败: {}", attempt + 1, e.getMessage());
-                if (attempt < 2) {
-                    long delay = (long) Math.pow(2, attempt) * 1000;
-                    log.info("等待{}ms后重试...", delay);
-                    Thread.sleep(delay);
+                if (primaryAvailable) {
+                    try {
+                        translatePrimary(batch, targetLanguage, budget, translations);
+                    } catch (ProviderFailure e) {
+                        primaryAvailable = e.kind == FailureKind.INVALID_RESULT;
+                        if (fallbackAvailable) {
+                            List<SpeechRecognitionService.RecognizedItem> missing = batch.stream()
+                                    .filter(item -> !translations.containsKey(cue(item))).toList();
+                            if (!missing.isEmpty()) translateFallback(missing, targetLanguage, budget, translations);
+                        }
+                    }
                 } else {
-                    log.error("翻译3次尝试均失败", e);
-                    throw e;
+                    translateFallback(batch, targetLanguage, budget, translations);
                 }
+            } catch (ExternalCallBudget.Exhausted e) {
+                failureCode = "translation_budget";
+                break;
+            } catch (ProviderFailure e) {
+                fallbackAvailable = e.kind == FailureKind.INVALID_RESULT;
+                log.warn("翻译回退失败: type={}", e.kind);
             }
+            i = end;
+            if (progress != null) progress.accept(i / (float) pending.size(), "字幕翻译");
         }
-        throw new RuntimeException("翻译失败");
+
+        List<TranslatedItem> results = new ArrayList<>(items.size());
+        List<TaskIssue> issues = new ArrayList<>();
+        for (var item : items) {
+            String translated = translations.get(cue(item));
+            if (translated == null && item.getText() != null && !item.getText().isBlank()) {
+                issues.add(new TaskIssue(TaskStage.TRANSLATING, failureCode, "该字幕暂无译文", item.getStartTime(), item.getEndTime()));
+            }
+            results.add(new TranslatedItem(item.getText(), translated == null ? "" : translated, item.getStartTime(), item.getEndTime()));
+        }
+        return new TranslationReport(List.copyOf(results), List.copyOf(issues));
     }
 
-    private List<String> translateWithSubBatches(List<SpeechRecognitionService.RecognizedItem> batch,
-                                                   String targetLanguage, int batchNum) {
-        List<String> allTranslated = new ArrayList<>();
-        int subSize = Math.max(1, batch.size() / 2);
-
-        if (subSize >= batch.size()) {
-            log.warn("第{}批已无法继续拆分(每批仅{}条)，尝试OpenRouter回退翻译", batchNum, batch.size());
-            for (SpeechRecognitionService.RecognizedItem item : batch) {
+    private void translatePrimary(List<SpeechRecognitionService.RecognizedItem> batch, String target,
+                                  ExternalCallBudget budget, Map<Cue, String> translations) {
+        try {
+            putTranslations(batch, callPrimaryWithRetry(prompt(batch, target), batch.size(), budget), translations);
+        } catch (ProviderFailure e) {
+            if (e.kind != FailureKind.INVALID_RESULT || batch.size() == 1) throw e;
+            int middle = batch.size() / 2;
+            boolean missing = false;
+            for (var part : List.of(batch.subList(0, middle), batch.subList(middle, batch.size()))) {
                 try {
-                    String translated = translateSingleViaOpenRouter(item.getText(), targetLanguage);
-                    allTranslated.add(translated);
-                } catch (Exception e) {
-                    log.warn("OpenRouter回退翻译也失败，该条翻译结果置空: {}", e.getMessage());
-                    allTranslated.add("");
+                    putTranslations(part, callPrimaryWithRetry(prompt(part, target), part.size(), budget), translations);
+                } catch (ProviderFailure splitFailure) {
+                    if (splitFailure.kind != FailureKind.INVALID_RESULT) throw splitFailure;
+                    missing = true;
                 }
             }
-            return allTranslated;
+            if (missing) throw new ProviderFailure(FailureKind.INVALID_RESULT);
         }
-
-        log.info("第{}批拆分为子批(每批{}条)重试", batchNum, subSize);
-
-        for (int i = 0; i < batch.size(); i += subSize) {
-            int end = Math.min(i + subSize, batch.size());
-            List<SpeechRecognitionService.RecognizedItem> subBatch = batch.subList(i, end);
-            try {
-                List<String> subResult = translateBatch(subBatch, targetLanguage);
-                allTranslated.addAll(subResult);
-                log.info("第{}批子批{}/{}重试成功, {}条", batchNum, (i / subSize) + 1, (batch.size() + subSize - 1) / subSize, subBatch.size());
-            } catch (Exception e) {
-                log.warn("第{}批子批翻译失败，递归拆分重试: {}", batchNum, e.getMessage());
-                List<String> deeperResult = translateWithSubBatches(subBatch, targetLanguage, batchNum * 100 + i);
-                allTranslated.addAll(deeperResult);
-            }
-        }
-
-        return allTranslated;
     }
 
-    /**
-     * 通过OpenRouter API翻译单条文本（作为DashScope翻译失败的回退方案）
-     */
-    private String translateSingleViaOpenRouter(String text, String targetLanguage) throws Exception {
-        String apiKey = appProperties.getOpenrouterApiKey();
-        if (apiKey == null || apiKey.isBlank()) {
-            throw new RuntimeException("OpenRouter API Key未配置");
+    private List<String> callPrimaryWithRetry(String prompt, int count, ExternalCallBudget budget) {
+        try {
+            return callModel(false, prompt, count, budget.claim(Duration.ofSeconds(60)));
+        } catch (ProviderFailure e) {
+            if (e.kind != FailureKind.TRANSIENT || Thread.currentThread().isInterrupted()) throw e;
+            return callModel(false, prompt, count, budget.claim(Duration.ofSeconds(60)));
         }
+    }
 
-        String prompt = String.format(
-            "请将以下文本翻译为%s（自动识别源语言），只输出翻译结果，不要添加任何解释：\n\n%s",
-            targetLanguage, text
-        );
+    private void translateFallback(List<SpeechRecognitionService.RecognizedItem> batch, String target,
+                                   ExternalCallBudget budget, Map<Cue, String> translations) {
+        putTranslations(batch, callModel(true, prompt(batch, target), batch.size(),
+                budget.claim(Duration.ofSeconds(60))), translations);
+    }
 
-        ObjectNode requestBody = objectMapper.createObjectNode();
-        requestBody.put("model", appProperties.getOpenrouterModel());
+    private static Cue cue(SpeechRecognitionService.RecognizedItem item) {
+        return new Cue(SubtitleGenerator.secondsToSrtTime(item.getStartTime()),
+                SubtitleGenerator.secondsToSrtTime(item.getEndTime()), item.getText());
+    }
 
-        ArrayNode messages = requestBody.putArray("messages");
-        ObjectNode userMsg = messages.addObject();
-        userMsg.put("role", "user");
-        userMsg.put("content", prompt);
+    private static void putTranslations(List<SpeechRecognitionService.RecognizedItem> batch, List<String> output,
+                                        Map<Cue, String> translations) {
+        if (output.size() != batch.size() || output.stream().anyMatch(text -> text == null || text.isBlank())) {
+            throw new ProviderFailure(FailureKind.INVALID_RESULT);
+        }
+        for (int i = 0; i < batch.size(); i++) translations.put(cue(batch.get(i)), output.get(i));
+    }
 
-        ObjectNode reasoning = objectMapper.createObjectNode();
-        reasoning.put("enabled", true);
-        requestBody.set("reasoning", reasoning);
+    private static String prompt(List<SpeechRecognitionService.RecognizedItem> batch, String target) {
+        StringBuilder numbered = new StringBuilder("翻译为 " + target + "。自动识别源语言。每行保留 [编号]，只输出译文。\n");
+        for (int i = 0; i < batch.size(); i++) {
+            numbered.append('[').append(i + 1).append("] ").append(batch.get(i).getText()).append('\n');
+        }
+        return numbered.toString();
+    }
 
-        String jsonBody = objectMapper.writeValueAsString(requestBody);
-        log.debug("OpenRouter请求体: {}", jsonBody);
+    private static boolean configured(String apiKey) {
+        return apiKey != null && !apiKey.isBlank();
+    }
 
-        Request request = new Request.Builder()
-            .url("https://openrouter.ai/api/v1/chat/completions")
-            .addHeader("Content-Type", "application/json")
-            .addHeader("Authorization", "Bearer " + apiKey)
-            .post(RequestBody.create(jsonBody, MediaType.parse("application/json")))
-            .build();
+    List<String> callModel(boolean fallback, String prompt, int expectedCount, Duration timeLimit) {
+        var body = mapper.createObjectNode().put("model", fallback ? properties.getOpenrouterModel() : properties.getTranslationModel());
+        var container = fallback ? body : body.putObject("input");
+        container.putArray("messages").addObject().put("role", "user").put("content", prompt);
+        if (!fallback) body.putObject("parameters").put("result_format", "message");
+        var request = new Request.Builder()
+                .url(fallback ? "https://openrouter.ai/api/v1/chat/completions"
+                        : properties.getDashscopeHttpBaseUrl().replaceFirst("/+$", "") + "/services/aigc/text-generation/generation")
+                .header("Authorization", "Bearer " + (fallback ? properties.getOpenrouterApiKey() : properties.getDashscopeApiKey()))
+                .post(RequestBody.create(body.toString(), JSON)).build();
+        var call = httpClient.newCall(request);
+        call.timeout().timeout(Math.max(1, timeLimit.toMillis()), TimeUnit.MILLISECONDS);
 
-        try (Response response = httpClient.newCall(request).execute()) {
-            String responseBody = response.body() != null ? response.body().string() : "";
+        try (Response response = call.execute()) {
+            int code = response.code();
             if (!response.isSuccessful()) {
-                throw new RuntimeException("OpenRouter API返回错误: HTTP " + response.code() + " - " + responseBody);
+                throw new ProviderFailure(code == 408 || code >= 500
+                        ? FailureKind.TRANSIENT : FailureKind.PERMANENT);
             }
-
-            JsonNode root = objectMapper.readTree(responseBody);
-            JsonNode choices = root.path("choices");
-            if (choices.isEmpty()) {
-                throw new RuntimeException("OpenRouter API返回空choices");
+            if (response.body() == null) throw new ProviderFailure(FailureKind.INVALID_RESULT);
+            var source = response.body().source();
+            if (source.request(MAX_RESPONSE_BYTES + 1L)) throw new ProviderFailure(FailureKind.INVALID_RESULT);
+            JsonNode json = mapper.readTree(source.readByteArray());
+            if (json == null) throw new ProviderFailure(FailureKind.INVALID_RESULT);
+            if (fallback ? json.hasNonNull("error") : json.hasNonNull("code")) {
+                throw new ProviderFailure(FailureKind.PERMANENT);
             }
-
-            String content = choices.get(0).path("message").path("content").asText("");
-            if (content.isBlank()) {
-                throw new RuntimeException("OpenRouter API返回空内容");
+            JsonNode choices = (fallback ? json : json.path("output")).path("choices");
+            try {
+                return parseTranslated(choices.path(0).path("message").path("content").asText(), expectedCount);
+            } catch (IllegalStateException e) {
+                throw new ProviderFailure(FailureKind.INVALID_RESULT);
             }
-
-            log.info("OpenRouter回退翻译成功: 原文长度={}, 译文长度={}", text.length(), content.length());
-            return content.trim();
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new ProviderFailure(FailureKind.INVALID_RESULT);
+        } catch (IOException e) {
+            throw new ProviderFailure(FailureKind.TRANSIENT);
         }
     }
 
-    /**
-     * 调用DashScope SDK进行文本生成翻译
-     */
-    private List<String> callQwenApi(String prompt, int expectedCount) throws Exception {
-        Generation gen = new Generation();
-        GenerationParam param = GenerationParam.builder()
-            .apiKey(appProperties.getDashscopeApiKey())
-            .model(appProperties.getTranslationModel())
-            .messages(Arrays.asList(
-                Message.builder()
-                    .role(Role.USER.getValue())
-                    .content(prompt)
-                    .build()
-            ))
-            .resultFormat(GenerationParam.ResultFormat.MESSAGE)
-            .build();
+    enum FailureKind { PERMANENT, TRANSIENT, INVALID_RESULT }
 
-        log.debug("调用翻译API: model={}, 期望{}条结果", appProperties.getTranslationModel(), expectedCount);
-        GenerationResult result = gen.call(param);
-        String text = result.getOutput().getChoices().get(0).getMessage().getContent();
-        log.debug("翻译API原始返回: {}", text);
-        return parseTranslated(text, expectedCount);
+    static final class ProviderFailure extends RuntimeException {
+        private final FailureKind kind;
+        ProviderFailure(FailureKind kind) {
+            super("翻译服务调用失败");
+            this.kind = kind;
+        }
     }
 
-    /**
-     * 解析模型返回的编号格式翻译结果。
-     *
-     * <p>按编号归位而非按行顺序取用；编号缺失或内容为空时抛异常，
-     * 由 {@link #translateBatch} 的有限次重试与拆批逻辑兜住，避免静默产出错位字幕。
-     *
-     * <p>包级可见（而非 private）：纯函数、无外部依赖，单独用单测覆盖各种畸形输出。
-     */
     private static final Pattern NUMBERED_LINE = Pattern.compile("^\\[(\\d+)\\]\\s*(.*)$");
 
     static List<String> parseTranslated(String text, int expectedCount) {
@@ -313,8 +251,6 @@ public class TranslatorService {
             } else if (current != null) {
                 // 模型把同一条译文折成多行，续接到上一条
                 byIndex.merge(current, " " + line, String::concat);
-            } else {
-                log.warn("忽略无编号的前置内容: {}", line);
             }
         }
 

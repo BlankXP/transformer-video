@@ -10,7 +10,7 @@ import java.util.List;
  */
 public record TaskDetail(
         String taskId,
-        String stage,
+        TaskStage stage,
         double progress,
         String message,
         long createdAt,
@@ -22,5 +22,7 @@ public record TaskDetail(
         boolean hasSrt,
         boolean hasRecognizedText,
         double duration,
-        List<SubtitleEntry> subtitles) {
+        List<SubtitleEntry> subtitles,
+        long subtitleRevision,
+        List<TaskIssue> issues) {
 }

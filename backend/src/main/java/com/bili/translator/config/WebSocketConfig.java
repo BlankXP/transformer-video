@@ -12,19 +12,19 @@ public class WebSocketConfig implements WebSocketConfigurer {
 
     private final ProgressWebSocketHandler progressWebSocketHandler;
     private final WsAuthInterceptor wsAuthInterceptor;
+    private final AppProperties appProperties;
 
     public WebSocketConfig(ProgressWebSocketHandler progressWebSocketHandler,
-                           WsAuthInterceptor wsAuthInterceptor) {
+                           WsAuthInterceptor wsAuthInterceptor, AppProperties appProperties) {
         this.progressWebSocketHandler = progressWebSocketHandler;
         this.wsAuthInterceptor = wsAuthInterceptor;
+        this.appProperties = appProperties;
     }
 
     @Override
     public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
-        // 令牌校验由 WsAuthInterceptor 兜底，因此允许跨源与开发代理连接；
-        // 若部署在多域名环境，可再配合 setAllowedOriginPatterns 进一步收紧。
         registry.addHandler(progressWebSocketHandler, "/ws/{taskId}")
-                .addInterceptors(wsAuthInterceptor)
-                .setAllowedOrigins("*");
+                .setAllowedOriginPatterns(WebConfig.parseOrigins(appProperties.getAllowedOrigins()).toArray(String[]::new))
+                .addInterceptors(wsAuthInterceptor);
     }
 }

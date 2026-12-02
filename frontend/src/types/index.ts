@@ -6,19 +6,26 @@ export type TaskStage =
   | "generating_subtitle"
   | "burning_subtitle"
   | "completed"
+  | "partial"
+  | "no_speech"
   | "failed";
 
-/**
- * 任务摘要：列表接口返回。
- *
- * 后端不再下发 video_path / srt_path 等服务器路径，只给 has_* 布尔；
- * 也不下发全量字幕（列表 10 秒轮询会拉几十 MB）。
- */
-export interface TaskSummary {
+export function isRetryableStage(stage: TaskStage | null | undefined) {
+  return stage === "partial" || stage === "failed";
+}
+
+export function isTerminalStage(stage: TaskStage | null | undefined) {
+  return stage === "completed" || stage === "no_speech" || isRetryableStage(stage);
+}
+
+export interface TaskProgress {
   task_id: string;
   stage: TaskStage;
   progress: number;
   message: string;
+}
+
+export interface TaskSummary extends TaskProgress {
   created_at?: number;
   url?: string;
   target_language?: string;
@@ -31,9 +38,24 @@ export interface TaskSummary {
   subtitle_count: number;
 }
 
+export interface TaskPage {
+  items: TaskSummary[];
+  next_cursor: string | null;
+}
+
 /** 任务详情：单任务查询返回，额外带字幕内容供编辑器使用 */
 export interface TaskDetail extends Omit<TaskSummary, "subtitle_count"> {
   subtitles: SubtitleEntry[];
+  subtitle_revision: number;
+  issues: TaskIssue[];
+}
+
+export interface TaskIssue {
+  stage: TaskStage;
+  code: string;
+  message: string;
+  start_seconds?: number | null;
+  end_seconds?: number | null;
 }
 
 export interface SubtitleEntry {

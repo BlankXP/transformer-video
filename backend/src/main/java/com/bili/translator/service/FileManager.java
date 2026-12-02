@@ -9,89 +9,178 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Comparator;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.List;
 import java.util.Set;
-import java.util.stream.Stream;
+import java.util.UUID;
+
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 @Service
 public class FileManager {
-
     private static final Logger log = LoggerFactory.getLogger(FileManager.class);
+    private static final String OWNER = ".bili-task";
+    private static final String DELETING = ".bili-delete";
+    private final Path root;
+    private final AppProperties properties;
 
-    private final AppProperties appProperties;
-
-    public FileManager(AppProperties appProperties) {
-        this.appProperties = appProperties;
+    public FileManager(AppProperties properties) {
+        this.properties = properties;
+        root = Path.of(properties.getTempDir()).toAbsolutePath().normalize();
     }
 
-    public Path createTaskDir(String taskId) {
-        Path taskDir = getTaskDir(taskId);
+    public void checkDiskBudget(String taskId) {
         try {
-            Files.createDirectories(taskDir);
+            Path dir = getTaskDir(taskId);
+            if (!isOwned(dir)) throw new IOException("无法访问任务工作目录");
+            if (Files.getFileStore(root).getUsableSpace() < properties.getMinFreeBytes()) {
+                throw new DiskBudgetExceeded("磁盘剩余空间不足");
+            }
+            if (sizeOfTask(dir) > properties.getMaxTaskBytes()) throw new DiskBudgetExceeded("任务临时文件超过配额");
+            long total = 0;
+            try (var dirs = Files.list(root)) {
+                for (Path task : dirs.filter(this::isOwned).toList()) {
+                    total += sizeOfTask(task);
+                    if (total > properties.getMaxTempBytes()) throw new DiskBudgetExceeded("临时存储超过全局配额");
+                }
+            }
         } catch (IOException e) {
-            throw new RuntimeException("创建任务目录失败: " + e.getMessage(), e);
+            throw new DiskBudgetExceeded("无法检查临时存储配额", e);
         }
-        return taskDir;
     }
 
-    public Path getTaskDir(String taskId) {
-        return Path.of(appProperties.getTempDir()).resolve(taskId);
+    private long sizeOfTask(Path dir) throws IOException {
+        long bytes = 0;
+        try (var entries = Files.list(dir)) {
+            for (Path path : entries.toList()) {
+                try {
+                    var attrs = Files.readAttributes(path, BasicFileAttributes.class, NOFOLLOW_LINKS);
+                    if (attrs.isRegularFile()) bytes += attrs.size();
+                } catch (java.nio.file.NoSuchFileException ignored) {
+                    // 另一个任务可能刚刚移动或清理了这个文件。
+                }
+            }
+        } catch (java.nio.file.NoSuchFileException ignored) {
+            // 已删除的目录不再占用空间。
+        }
+        return bytes;
     }
 
-    /**
-     * 清理不属于任何已知任务、且超过保留期的目录。
-     *
-     * <p>按任务维度的清理由 {@code PipelineProcessor#cleanupExpiredTasks} 负责，
-     * 这里只处理「没有任何任务指向」的残留目录（服务中断、元数据损坏等）。
-     */
-    public void cleanupOrphanDirs(Set<String> knownTaskIds, int maxAgeHours) {
-        Path tempDir = Path.of(appProperties.getTempDir());
-        if (!Files.exists(tempDir)) {
-            return;
-        }
-        long cutoff = System.currentTimeMillis() - maxAgeHours * 3600_000L;
-
-        try (Stream<Path> dirs = Files.list(tempDir)) {
-            dirs.filter(Files::isDirectory)
-                .filter(dir -> !knownTaskIds.contains(dir.getFileName().toString()))
-                .filter(dir -> lastModifiedMillis(dir) < cutoff)
-                .forEach(this::deleteRecursively);
-        } catch (IOException e) {
-            log.warn("清理残留目录失败: {}", e.getMessage());
-        }
+    public static class DiskBudgetExceeded extends RuntimeException {
+        public DiskBudgetExceeded(String message) { super(message); }
+        public DiskBudgetExceeded(String message, Throwable cause) { super(message, cause); }
     }
 
     @PostConstruct
-    public void init() {
-        Path tempDir = Path.of(appProperties.getTempDir());
+    public void init() throws IOException {
+        if (root.getParent() == null) throw new IOException("任务存储必须使用专用子目录");
+        Files.createDirectories(root);
+        if (!root.toRealPath().equals(root)) throw new IOException("任务存储目录不能通过链接访问");
+    }
+
+    public Path getTaskDir(String taskId) {
+        if (!validId(taskId)) throw new IllegalArgumentException("无效的任务 ID");
+        return root.resolve(taskId);
+    }
+
+    public void initializeTaskDir(String taskId) throws IOException {
+        init();
+        Path dir = getTaskDir(taskId);
+        Files.createDirectory(dir);
+        Files.createFile(dir.resolve(OWNER));
+    }
+
+    public Path createTaskDir(String taskId) {
+        Path dir = getTaskDir(taskId);
+        // 新任务入口已经建立归属标记。目录若在任务运行前丢失，交给失败处理。
+        if (!isOwned(dir)) throw new IllegalStateException("任务目录不存在或未经登记");
+        return dir;
+    }
+
+    public boolean isTaskDirectory(Path dir) {
         try {
-            Files.createDirectories(tempDir);
+            return root.equals(dir.getParent()) && validId(dir.getFileName().toString())
+                    && Files.isDirectory(dir, NOFOLLOW_LINKS) && dir.toRealPath().equals(dir);
         } catch (IOException e) {
-            throw new RuntimeException("创建临时目录失败: " + e.getMessage(), e);
+            return false;
         }
     }
 
-    private long lastModifiedMillis(Path path) {
+    public void adoptTaskDirectory(Path dir) throws IOException {
+        if (!isTaskDirectory(dir)) throw new IOException("任务目录路径无效");
+        if (!Files.exists(dir.resolve(OWNER), NOFOLLOW_LINKS)) Files.createFile(dir.resolve(OWNER));
+        if (!isOwned(dir)) throw new IOException("任务目录归属标记无效");
+    }
+
+    public boolean deletionPending(Path dir) {
+        return isOwned(dir) && Files.isRegularFile(dir.resolve(DELETING), NOFOLLOW_LINKS);
+    }
+
+    public void markForDeletion(String taskId) throws IOException {
+        Path dir = getTaskDir(taskId);
+        if (!Files.exists(dir, NOFOLLOW_LINKS)) return;
+        if (!isOwned(dir)) throw new IOException("任务目录未经登记");
+        if (!deletionPending(dir)) Files.createFile(dir.resolve(DELETING));
+    }
+
+    public void finishDeletion(Path dir) throws IOException {
+        if (!deletionPending(dir)) {
+            if (Files.exists(dir, NOFOLLOW_LINKS)) throw new IOException("任务未标记删除");
+            return;
+        }
+        Path pending = dir.resolve(DELETING);
+        Path owner = dir.resolve(OWNER);
+        try (var entries = Files.list(dir)) {
+            List<Path> artifacts = entries.filter(path -> !path.equals(pending) && !path.equals(owner)).toList();
+            // 应用产物全是平铺文件。遇到未知子目录时保留目录和删除记录，等待检查。
+            if (artifacts.stream().anyMatch(path -> Files.isDirectory(path, NOFOLLOW_LINKS))) {
+                throw new IOException("任务目录包含未知子目录");
+            }
+            for (Path artifact : artifacts) Files.deleteIfExists(artifact);
+        }
+        Files.delete(pending);
         try {
-            return Files.getLastModifiedTime(path).toMillis();
+            Files.delete(owner);
+            Files.delete(dir);
         } catch (IOException e) {
-            // 读不到时间时保守处理，不删除
-            return Long.MAX_VALUE;
+            if (isTaskDirectory(dir)) {
+                adoptTaskDirectory(dir);
+                if (!Files.exists(pending, NOFOLLOW_LINKS)) Files.createFile(pending);
+            }
+            throw e;
         }
     }
 
-    private void deleteRecursively(Path dir) {
-        try (Stream<Path> walk = Files.walk(dir)) {
-            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+    public void cleanupOrphanDirs(Set<String> known, int retentionHours) {
+        long cutoff = System.currentTimeMillis() - retentionHours * 3600_000L;
+        try (var dirs = Files.list(root)) {
+            List<Path> candidates = dirs.filter(this::isOwned)
+                    .filter(dir -> !known.contains(dir.getFileName().toString())).toList();
+            for (Path dir : candidates) {
                 try {
-                    Files.deleteIfExists(p);
-                } catch (IOException ignored) {
-                    // 文件被占用时跳过，交给下次清理
+                    if (!deletionPending(dir)) {
+                        if (Files.getLastModifiedTime(dir, NOFOLLOW_LINKS).toMillis() >= cutoff) continue;
+                        markForDeletion(dir.getFileName().toString());
+                    }
+                    finishDeletion(dir);
+                } catch (IOException e) {
+                    log.warn("任务目录待重新清理: {}", dir.getFileName(), e);
                 }
-            });
-            log.info("已清理残留目录: {}", dir.getFileName());
+            }
         } catch (IOException e) {
-            log.warn("删除目录失败: {} - {}", dir, e.getMessage());
+            log.warn("扫描待清理任务失败", e);
+        }
+    }
+
+    private boolean isOwned(Path dir) {
+        return isTaskDirectory(dir) && Files.isRegularFile(dir.resolve(OWNER), NOFOLLOW_LINKS);
+    }
+
+    private static boolean validId(String id) {
+        try {
+            return UUID.fromString(id).toString().equals(id);
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 }

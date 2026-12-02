@@ -12,7 +12,7 @@ package com.bili.translator.model;
  */
 public record TaskSummary(
         String taskId,
-        String stage,
+        TaskStage stage,
         double progress,
         String message,
         long createdAt,

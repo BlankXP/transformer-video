@@ -2,12 +2,20 @@ package com.bili.translator.util;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 共享看门狗的队列行为。
@@ -19,6 +27,27 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 队列会随子进程数量不断增长。
  */
 class ProcessRunnerWatchdogTest {
+
+    @Test
+    @Timeout(12)
+    void aDiskBudgetBreachInterruptsAnAlreadyRunningProcess() {
+        var checks = new AtomicInteger();
+        var started = new AtomicBoolean();
+        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        ProcessRunner.withinResourceBudget(() -> {
+            if (checks.incrementAndGet() > 1 && started.get()) throw new IllegalStateException("fixture quota");
+        }, () -> assertThatThrownBy(() -> ProcessRunner.run(List.of(java, "-cp", System.getProperty("java.class.path"),
+                        IdleProcess.class.getName()), Duration.ofSeconds(8), line -> started.set(true)))
+                .isInstanceOf(IllegalStateException.class).hasMessage("fixture quota"));
+        assertThat(checks.get()).isGreaterThanOrEqualTo(2);
+    }
+
+    public static class IdleProcess {
+        public static void main(String[] args) throws Exception {
+            System.out.println("started");
+            Thread.sleep(30_000);
+        }
+    }
 
     @Test
     @DisplayName("取消的超时任务立即离开队列，而不是留到数小时后到期")

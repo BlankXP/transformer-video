@@ -1,0 +1,72 @@
+name: Dependency and image scan
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  schedule:
+    - cron: '28 4 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Audit frontend lockfile
+        run: npm audit --audit-level=high
+        working-directory: frontend
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build and test runtime image
+        run: docker build --file backend/Dockerfile --tag bili-translator:scan .
+      - name: Verify Tomcat CVE-2026-133325 does not affect the runtime
+        id: tomcat_vex
+        run: |
+          jar="$RUNNER_TEMP/bili-translator-scan.jar"
+          container_id=$(docker create bili-translator:scan)
+          trap 'docker rm "$container_id" >/dev/null; rm -f "$jar"' EXIT
+          docker cp "$container_id:/app/app.jar" "$jar"
+          python3 - "$jar" <<'PY'
+          import os
+          import sys
+          from io import BytesIO
+          from zipfile import ZipFile
+
+          affected_class = "/org/apache/catalina/tribes/transport/nio/TlsChannel.class"
+          with ZipFile(sys.argv[1]) as app:
+              entries = app.namelist()
+              if "BOOT-INF/lib/tomcat-embed-core-11.0.29.jar" not in entries:
+                  sys.exit(0)
+              if any(f"/{entry}".endswith(affected_class) for entry in entries):
+                  print("Tomcat Tribes TLS channel found in the application. Scanning without VEX.")
+                  sys.exit(0)
+              for entry in entries:
+                  if entry.startswith("BOOT-INF/lib/") and entry.endswith(".jar"):
+                      with ZipFile(BytesIO(app.read(entry))) as dependency:
+                          if any(f"/{name}".endswith(affected_class) for name in dependency.namelist()):
+                              print(f"Tomcat Tribes TLS channel found in {entry}. Scanning without VEX.")
+                              sys.exit(0)
+
+          print("Tomcat Tribes TLS channel is absent. Applying the version-specific CVE-2026-133325 VEX statement.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("document=.github/vex/CVE-2026-133325.openvex.json\n")
+          PY
+      - name: Scan runtime image and packaged Java dependencies
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        env:
+          GRYPE_SHOW_SUPPRESSED: 'true'
+        with:
+          image: bili-translator:scan
+          output-format: table
+          severity-cutoff: high
+          fail-build: true
+          vex: ${{ steps.tomcat_vex.outputs.document }}

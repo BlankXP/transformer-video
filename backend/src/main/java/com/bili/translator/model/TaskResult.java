@@ -12,6 +12,29 @@ public class TaskResult {
     private double duration;
     private String completedSteps;
     private String audioPath;
+    private List<TaskIssue> issues = List.of();
+    private long subtitleRevision;
+
+    public TaskResult() {}
+
+    public TaskResult(TaskResult source) {
+        videoPath = source.videoPath;
+        srtPath = source.srtPath;
+        recognizedTextPath = source.recognizedTextPath;
+        burnedVideoPath = source.burnedVideoPath;
+        subtitles = source.subtitles == null ? null : source.subtitles.stream()
+                .map(entry -> entry == null ? null : new SubtitleEntry(entry)).toList();
+        duration = source.duration;
+        completedSteps = source.completedSteps;
+        audioPath = source.audioPath;
+        issues = List.copyOf(source.getIssues());
+        subtitleRevision = source.subtitleRevision;
+    }
+
+    public List<TaskIssue> getIssues() { return issues == null ? List.of() : issues; }
+    public void setIssues(List<TaskIssue> value) { issues = value; }
+    public long getSubtitleRevision() { return subtitleRevision; }
+    public void setSubtitleRevision(long value) { subtitleRevision = value; }
 
     public String getVideoPath() {
         return videoPath;

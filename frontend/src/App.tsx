@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback, useSyncExternalStore } from "react";
 import VideoInput from "./components/VideoInput";
 import ProgressPanel from "./components/ProgressPanel";
 import SubtitleEditor from "./components/SubtitleEditor";
@@ -9,15 +9,14 @@ import LoginPage from "./components/LoginPage";
 import useTask from "./hooks/useTask";
 import useWebSocket from "./hooks/useWebSocket";
 import {
-  AuthError,
-  saveSubtitle,
-  API_BASE_URL,
   login,
   getToken,
   setToken,
   removeToken,
+  subscribeToSession,
 } from "./api/client";
 import type { SubtitleEntry, ProcessRequest } from "./types";
+import { isTerminalStage } from "./types";
 
 interface Toast {
   text: string;
@@ -25,7 +24,7 @@ interface Toast {
 }
 
 function App() {
-  const [authenticated, setAuthenticated] = useState(!!getToken());
+  const authenticated = useSyncExternalStore(subscribeToSession, getToken) !== null;
   const [showLogin, setShowLogin] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -33,38 +32,21 @@ function App() {
   const [selectedUrl, setSelectedUrl] = useState<string>("");
   const [toast, setToast] = useState<Toast | null>(null);
 
-  const { taskId, status, loading, error, startTask, refreshStatus, selectTask, clearError } = useTask();
-  const { stage, progress, message } = useWebSocket(taskId);
-  const [subtitles, setSubtitles] = useState<SubtitleEntry[]>([]);
-  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const reportError = useCallback((error: unknown) => {
+    setToast({ text: error instanceof Error ? error.message : "操作失败", type: "error" });
+  }, []);
+  const { taskId, run, status, loading, startTask, refreshStatus, selectTask, clearTask, saveSubtitles } = useTask(reportError);
+  const live = useWebSocket(authenticated ? taskId : null, run, reportError);
+  const liveStage = live?.stage;
+  const processingIssues = status?.issues ?? [];
+  const shownProgress = isTerminalStage(status?.stage) ? status : live ?? status;
+  useEffect(() => subscribeToSession(() => clearTask()), [clearTask]);
 
   useEffect(() => {
-    if (stage === "completed" && taskId) {
-      refreshStatus();
+    if (isTerminalStage(liveStage) && taskId && liveStage !== status?.stage) {
+      void refreshStatus(taskId);
     }
-  }, [stage, taskId, refreshStatus]);
-
-  useEffect(() => {
-    if (status) {
-      setSubtitles(status.subtitles || []);
-      // 是否有可播放视频看 has_video：服务器路径已不再下发到浏览器
-      setVideoUrl(status.has_video ? `${API_BASE_URL}/api/video/${taskId}/stream` : null);
-    } else {
-      setSubtitles([]);
-      setVideoUrl(null);
-    }
-  }, [status, taskId]);
-
-  // 任务层的错误统一冒泡为提示
-  useEffect(() => {
-    if (!error) return;
-    setToast({ text: error, type: "error" });
-    // AuthError 会清掉本地令牌，这里同步退回未登录态
-    if (!getToken() && authenticated) {
-      setAuthenticated(false);
-    }
-    clearError();
-  }, [error, clearError, authenticated]);
+  }, [liveStage, status?.stage, taskId, refreshStatus]);
 
   useEffect(() => {
     if (!toast) return;
@@ -77,9 +59,9 @@ function App() {
     setAuthError(null);
     try {
       const result = await login(user, pass);
+      clearTask();
       setToken(result.token);
       setUsername(result.username);
-      setAuthenticated(true);
       setShowLogin(false);
     } catch (e: unknown) {
       setAuthError(e instanceof Error ? e.message : "登录失败");
@@ -90,50 +72,23 @@ function App() {
 
   const handleLogout = () => {
     removeToken();
-    setAuthenticated(false);
+    clearTask();
     setUsername("");
   };
 
   const handleSubmit = async (request: ProcessRequest) => {
     setSelectedUrl(request.url);
-    setSubtitles([]);
-    setVideoUrl(null);
     // 查重与创建在后端一次完成（按 URL + 是否翻译 + 目标语言），
     // 命中已有任务时复用并回填状态，避免前端先查后建的竞态
     await startTask(request);
   };
 
-  const handleSaveSubtitles = async (updatedSubtitles: SubtitleEntry[]) => {
-    if (!taskId) return;
-    try {
-      const result = await saveSubtitle(taskId, updatedSubtitles);
-      setSubtitles(updatedSubtitles);
+  const handleSaveSubtitles = async (id: string, revision: number, updatedSubtitles: SubtitleEntry[]) => {
+    const result = await saveSubtitles(id, revision, updatedSubtitles);
+    if (result) {
       setToast({ text: result.message || "字幕已保存", type: "ok" });
-    } catch (e) {
-      if (e instanceof AuthError) {
-        setAuthenticated(false);
-      }
-      setToast({ text: e instanceof Error ? e.message : "保存失败", type: "error" });
     }
   };
-
-  const handleTaskSelect = async (selectedTaskId: string) => {
-    await selectTask(selectedTaskId);
-  };
-
-  const handleRetry = async (retryTaskId: string) => {
-    await selectTask(retryTaskId);
-  };
-
-  const handleDelete = (deletedTaskId: string) => {
-    if (taskId === deletedTaskId) {
-      setSubtitles([]);
-      setVideoUrl(null);
-    }
-  };
-
-  // 子组件操作失败统一走全局 toast（不再用原生 alert）
-  const showError = (text: string) => setToast({ text, type: "error" });
 
   const toastNode = toast ? (
     <div
@@ -198,20 +153,45 @@ function App() {
       <main className="max-w-7xl mx-auto px-4 py-6 space-y-6">
         <VideoInput onSubmit={handleSubmit} loading={loading} authenticated={authenticated} onLoginClick={() => setShowLogin(true)} initialUrl={selectedUrl} />
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <ProgressPanel stage={stage} progress={progress} message={message} />
-          <VideoPlayer videoUrl={videoUrl} />
+          <ProgressPanel
+            stage={authenticated ? shownProgress?.stage ?? null : null}
+            progress={shownProgress?.progress ?? 0}
+            message={shownProgress?.message ?? ""}
+          />
+          <VideoPlayer key={authenticated ? taskId : null} taskId={authenticated && status?.has_video ? status.task_id : null} onError={reportError} />
         </div>
-        {authenticated && (
-          <SubtitleEditor subtitles={subtitles} onSave={handleSaveSubtitles} disabled={loading} />
+        {authenticated && processingIssues.length > 0 && (
+          <details className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm">
+            <summary className="cursor-pointer font-medium">处理记录（{processingIssues.length} 项）</summary>
+            <ul className="mt-2 space-y-1">
+              {processingIssues.slice(0, 20).map((issue, index) => (
+                <li key={index}>
+                  {issue.start_seconds != null && issue.end_seconds != null && (
+                    <span>{issue.start_seconds.toFixed(1)}–{issue.end_seconds.toFixed(1)} 秒 · </span>
+                  )}
+                  {issue.message}
+                </li>
+              ))}
+              {processingIssues.length > 20 && <li>另有 {processingIssues.length - 20} 项未展开</li>}
+            </ul>
+          </details>
         )}
-        <DownloadPanel taskId={taskId} task={status} />
-        <TaskHistoryPanel
-          authenticated={authenticated}
-          onTaskSelect={handleTaskSelect}
-          onRetry={handleRetry}
-          onDelete={handleDelete}
-          onError={showError}
-        />
+        {authenticated && status && isTerminalStage(status.stage) && (
+          <SubtitleEditor
+            key={status.task_id + ":" + run + ":" + status.subtitle_revision}
+            subtitles={status.subtitles}
+            onSave={subtitles => handleSaveSubtitles(status.task_id, status.subtitle_revision, subtitles)}
+            disabled={loading}
+          />
+        )}
+        {authenticated && <DownloadPanel taskId={taskId} task={status} />}
+        {authenticated && <TaskHistoryPanel
+          selectedTaskId={taskId}
+          onTaskSelect={selectTask}
+          onRetry={selectTask}
+          onDelete={clearTask}
+          onError={reportError}
+        />}
       </main>
     </div>
   );

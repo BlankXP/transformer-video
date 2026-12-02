@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 
 interface Props {
   onLogin: (username: string, password: string) => Promise<void>;
@@ -7,6 +7,7 @@ interface Props {
 }
 
 function LoginPage({ onLogin, error, loading }: Props) {
+  const formId = useId();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
 
@@ -24,14 +25,18 @@ function LoginPage({ onLogin, error, loading }: Props) {
         </div>
         <form
           onSubmit={handleSubmit}
+          aria-busy={loading}
           className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 space-y-4"
         >
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">
+            <label htmlFor={formId + "-username"} className="block text-sm font-medium text-gray-700 mb-1">
               用户名
             </label>
             <input
+              id={formId + "-username"}
+              name="username"
               type="text"
+              autoComplete="username"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="请输入用户名"
@@ -41,11 +46,14 @@ function LoginPage({ onLogin, error, loading }: Props) {
             />
           </div>
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">
+            <label htmlFor={formId + "-password"} className="block text-sm font-medium text-gray-700 mb-1">
               密码
             </label>
             <input
+              id={formId + "-password"}
+              name="password"
               type="password"
+              autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="请输入密码"
@@ -54,7 +62,7 @@ function LoginPage({ onLogin, error, loading }: Props) {
             />
           </div>
           {error && (
-            <p className="text-red-600 text-sm">{error}</p>
+            <p className="text-red-700 text-sm" role="alert">{error}</p>
           )}
           <button
             type="submit"
