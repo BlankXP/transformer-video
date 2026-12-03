@@ -89,7 +89,16 @@ jobs:
           container_id=$(docker run "${docker_args[@]}" bili-translator:scan)
           base="http://$(docker port "$container_id" 8000/tcp)"
           http=(curl --fail --silent --show-error --max-time 3)
-          "${http[@]}" --retry 30 --retry-delay 1 --retry-connrefused "$base/actuator/health/readiness"
+          deadline=$((SECONDS + 90))
+          until readiness=$("${http[@]}" "$base/actuator/health/readiness" 2>&1); do
+            state=$(docker inspect --format '{{.State.Status}}' "$container_id")
+            if [[ "$state" != running ]] || (( SECONDS >= deadline )); then
+              printf 'Application did not become ready (container: %s): %s\n' "$state" "$readiness" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          printf '%s\n' "$readiness"
           asset=$(
             "${http[@]}" "$base/" |
               python3 -c 'import re, sys; print(re.search(r"src=\"(/assets/[^\"]+\.js)\"", sys.stdin.read()).group(1))'
