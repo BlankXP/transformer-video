@@ -1,7 +1,9 @@
 package com.bili.translator.service;
 
+import com.bili.translator.model.TaskArtifact;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -12,6 +14,20 @@ import static com.bili.translator.service.TaskAccessService.Purpose.PROGRESS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class TaskAccessServiceTest {
+    @Test
+    void downloadTicketsAreBoundedAndConsumptionFreesCapacity() {
+        var service = new AccessTicketService();
+        Path file = Path.of("video.mp4");
+        String first = service.issue("fixture", TaskArtifact.VIDEO, file);
+        for (int i = 1; i < 2048; i++) {
+            assertThat(service.issue("fixture", TaskArtifact.VIDEO, file)).isNotNull();
+        }
+        assertThat(service.issue("fixture", TaskArtifact.VIDEO, file)).isNull();
+        assertThat(service.consume(first).path()).isEqualTo(file);
+        assertThat(service.consume(first)).isNull();
+        assertThat(service.issue("fixture", TaskArtifact.VIDEO, file)).isNotNull();
+    }
+
     @Test
     void progressGrantIsSingleUseAndBoundToItsTaskAndPurpose() {
         TaskAccessService service = new TaskAccessService();

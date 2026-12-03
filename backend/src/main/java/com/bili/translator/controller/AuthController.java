@@ -1,6 +1,7 @@
 package com.bili.translator.controller;
 
 import com.bili.translator.config.AppProperties;
+import com.bili.translator.config.JwtAuthInterceptor.AllowWithoutJwt;
 import com.bili.translator.util.JwtUtil;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpHeaders;
@@ -26,6 +27,7 @@ public class AuthController {
     }
 
     @PostMapping("/login")
+    @AllowWithoutJwt
     public ResponseEntity<?> login(@RequestBody Map<String, String> body, HttpServletRequest request) {
         String username = body.get("username");
         String password = body.get("password");

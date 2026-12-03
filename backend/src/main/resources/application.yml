@@ -5,6 +5,11 @@ server:
 spring:
   jackson:
     property-naming-strategy: SNAKE_CASE
+    deserialization:
+      fail-on-trailing-tokens: true
+  web:
+    resources:
+      add-mappings: false
 
 management:
   endpoints.web.exposure.include: health

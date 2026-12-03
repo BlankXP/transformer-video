@@ -24,5 +24,6 @@ public record TaskDetail(
         double duration,
         List<SubtitleEntry> subtitles,
         long subtitleRevision,
-        List<TaskIssue> issues) {
+        List<TaskIssue> issues,
+        List<TaskStage> completedSteps) {
 }

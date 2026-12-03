@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { TaskDetail, ProcessRequest, SubtitleEntry } from "../types";
-import { getTaskStatus, saveSubtitle, submitTask } from "../api/client";
-import { createTaskRequests, loadTaskDetail, saveTaskSubtitles } from "./taskRequests";
+import { AuthError, HttpError, getTaskStatus, saveSubtitle, submitTask } from "../api/client";
+import { createTaskRequests, refreshTaskDetail, saveTaskSubtitles } from "./taskRequests";
 
 export default function useTask(onError: (error: unknown) => void) {
   const [taskId, setTaskId] = useState<string | null>(null);
@@ -9,6 +9,7 @@ export default function useTask(onError: (error: unknown) => void) {
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const currentTask = useRef<string | null>(null);
   const [selection] = useState(createTaskRequests);
   const [details] = useState(createTaskRequests);
@@ -24,6 +25,7 @@ export default function useTask(onError: (error: unknown) => void) {
     setDetail(null);
     setLoading(false);
     setSaving(false);
+    setDetailError(null);
   }, [selection, details, saves]);
 
   useEffect(() => () => {
@@ -32,15 +34,17 @@ export default function useTask(onError: (error: unknown) => void) {
     saves.cancel();
   }, [selection, details, saves]);
 
-  const refreshStatus = useCallback(async (id: string) => {
+  const refreshStatus = useCallback(async (id: string, retry = false) => {
     if (currentTask.current !== id) return;
     const signal = details.begin();
+    setDetailError(null);
     try {
-      await loadTaskDetail(id, signal, getTaskStatus, setDetail);
+      await refreshTaskDetail(id, signal, getTaskStatus, setDetail, retry ? [500, 1_500] : [],
+        error => !(error instanceof AuthError) && (!(error instanceof HttpError) || error.status >= 500 || error.status === 429));
     } catch (error) {
-      if (!signal.aborted) onError(error);
+      if (!signal.aborted) setDetailError(error instanceof Error ? error.message : "任务详情加载失败");
     }
-  }, [details, onError]);
+  }, [details]);
 
   const showTask = useCallback((id: string) => {
     currentTask.current = id;
@@ -75,12 +79,12 @@ export default function useTask(onError: (error: unknown) => void) {
     try {
       const result = await saveTaskSubtitles(id, revision, subtitles, signal, saveSubtitle,
         saved => onSaved(saved.message), onError);
-      if (result && !signal.aborted) await refreshStatus(id);
+      if (result && !signal.aborted) await refreshStatus(id, true);
     } finally {
       if (!signal.aborted) setSaving(false);
     }
   }, [saves, onError, refreshStatus]);
 
   const status = detail?.task_id === taskId ? detail : null;
-  return { taskId, run, status, loading, saving, startTask, refreshStatus, selectTask, clearTask, saveSubtitles };
+  return { taskId, run, status, loading, saving, detailError, startTask, refreshStatus, selectTask, clearTask, saveSubtitles };
 }

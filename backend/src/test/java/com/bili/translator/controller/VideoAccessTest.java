@@ -1,7 +1,8 @@
 package com.bili.translator.controller;
 
 import com.bili.translator.config.AppProperties;
-import com.bili.translator.config.JwtAuthFilter;
+import com.bili.translator.config.JwtAuthInterceptor;
+import com.bili.translator.config.RequestBodyLimits;
 import com.bili.translator.config.WsAuthInterceptor;
 import com.bili.translator.model.ProcessRequest;
 import com.bili.translator.model.DownloadTicketRequest;
@@ -47,6 +48,7 @@ class VideoAccessTest {
         AppProperties properties = new AppProperties();
         properties.setTempDir(root.toString());
         properties.setJwtSecret("test-signing-value-only-for-local-test-run");
+        properties.setAuthPassword("fixture-password");
         authorization = "Bearer " + JwtUtil.generateToken("tester", properties.getJwtSecret(), 60000);
         taskAccess = new TaskAccessService();
         var downloader = new VideoDownloader(properties) {
@@ -65,8 +67,28 @@ class VideoAccessTest {
         request.setTranslateSubtitles(false);
         id = processor.submit(request).taskId();
         mvc = MockMvcBuilders.standaloneSetup(new VideoController(processor, taskAccess),
-                        new DownloadController(processor, new AccessTicketService()))
-                .addFilters(new JwtAuthFilter(properties)).build();
+                        new DownloadController(processor, new AccessTicketService()),
+                        new SubtitleController(processor), new AuthController(properties))
+                .setControllerAdvice(new RequestBodyLimits())
+                .addInterceptors(new JwtAuthInterceptor(properties)).build();
+    }
+
+    @Test
+    void protectedHandlersRequireJwtBeforeReadingTheirBodies() throws Exception {
+        mvc.perform(post("/api/video/process").contentType("application/json").content("{}"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(put("/api/subtitle/" + id).contentType("application/json").content("{}"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(post("/api/auth/login").contentType("application/json")
+                        .content("{\"username\":\"admin\",\"password\":\"fixture-password\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.token").isNotEmpty());
+    }
+
+    @Test
+    void rejectsAnOversizedJsonBodyAtTheControllerBoundary() throws Exception {
+        mvc.perform(post("/api/auth/login").contentType("application/json")
+                        .content("{\"username\":\"" + "x".repeat(32 * 1024) + "\"}"))
+                .andExpect(status().is(413));
     }
 
     @Test

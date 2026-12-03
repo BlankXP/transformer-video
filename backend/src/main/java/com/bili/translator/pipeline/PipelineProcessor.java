@@ -21,9 +21,10 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
@@ -33,8 +34,9 @@ import static com.bili.translator.pipeline.TaskFiles.*;
 @Service
 public class PipelineProcessor {
     private static final Logger log = LoggerFactory.getLogger(PipelineProcessor.class);
-    private final Object lifecycleLock = new Object();
-    private final Set<String> running = new HashSet<>();
+    private final Object[] submissionLocks = newLocks();
+    private final Object[] taskLocks = newLocks();
+    private final Set<String> running = ConcurrentHashMap.newKeySet();
 
     private final AppProperties properties;
     private final FileManager files;
@@ -54,17 +56,31 @@ public class PipelineProcessor {
     }
 
     public CreateResult submit(ProcessRequest request) {
-        synchronized (lifecycleLock) {
+        synchronized (lockFor(submissionLocks, java.util.Objects.hashCode(TaskKey.of(request)))) {
             String existing = store.findDuplicate(request);
             if (existing != null) return new CreateResult(existing, true);
-            TaskStatus task = store.create(request);
-            launch(task);
-            return new CreateResult(task.getTaskId(), false);
+            String id = UUID.randomUUID().toString();
+            synchronized (taskLock(id)) {
+                launch(store.create(id, request));
+            }
+            return new CreateResult(id, false);
         }
     }
 
+    private Object taskLock(String id) {
+        return lockFor(taskLocks, id.hashCode());
+    }
+
+    private static Object lockFor(Object[] locks, int hash) {
+        return locks[Math.floorMod(hash, locks.length)];
+    }
+
+    private static Object[] newLocks() {
+        return java.util.stream.IntStream.range(0, 64).mapToObj(index -> new Object()).toArray();
+    }
+
     public boolean retry(String taskId) {
-        synchronized (lifecycleLock) {
+        synchronized (taskLock(taskId)) {
             if (running.contains(taskId)) throw new IllegalStateException("任务已在执行中");
             TaskStatus task = store.workingCopy(taskId);
             if (task == null) return false;
@@ -94,7 +110,7 @@ public class PipelineProcessor {
                 try {
                     pipeline.run(task);
                 } finally {
-                    synchronized (lifecycleLock) {
+                    synchronized (taskLock(id)) {
                         running.remove(id);
                     }
                 }
@@ -109,14 +125,18 @@ public class PipelineProcessor {
     }
 
     public boolean updateSubtitles(String taskId, long revision, List<SubtitleEntry> entries) {
-        synchronized (lifecycleLock) {
+        SubtitleGenerator.validateEdit(entries, 0, properties.getMaxVideoDuration());
+        synchronized (taskLock(taskId)) {
             TaskStatus task = store.workingCopy(taskId);
             if (task == null || task.getResult() == null || task.getResult().getSubtitles() == null) return false;
             if (running.contains(taskId)) throw new IllegalStateException("任务运行期间无法修改字幕");
 
             TaskResult result = task.getResult();
             if (revision != result.getSubtitleRevision()) throw new IllegalStateException("字幕已更新，请重新载入后再保存");
-            SubtitleGenerator.validateEdit(entries, result.getDuration(), properties.getMaxVideoDuration());
+            SubtitleGenerator.validateEditDuration(entries, result.getDuration(), properties.getMaxVideoDuration());
+            List<SubtitleEntry> previous = result.getSubtitles();
+            if (entries.size() == previous.size() && java.util.stream.IntStream.range(0, entries.size())
+                    .allMatch(index -> entries.get(index).hasSameContent(previous.get(index)))) return true;
             Path dir = files.getTaskDir(taskId);
             long nextRevision = revision + 1;
             Path srt = dir.resolve("subtitles-v" + nextRevision + ".srt");
@@ -126,7 +146,7 @@ public class PipelineProcessor {
             TaskCheckpoints.writeSteps(result, steps);
             result.setSubtitles(entries.stream().map(SubtitleEntry::new).toList());
             result.setSubtitleRevision(nextRevision);
-            result.setSrtPath(srt.toString());
+            result.setSrtPath(srt.getFileName().toString());
             result.setBurnedVideoPath(null);
             var issues = new ArrayList<>(result.getIssues().stream()
                     .filter(issue -> issue.stage() != BURNING_SUBTITLE).toList());
@@ -151,7 +171,7 @@ public class PipelineProcessor {
     }
 
     public boolean deleteTask(String taskId) {
-        synchronized (lifecycleLock) {
+        synchronized (taskLock(taskId)) {
             if (running.contains(taskId)) throw new IllegalStateException("任务正在处理中，请等待完成后再删除");
             if (store.progress(taskId) == null && !files.isDeletionPending(taskId)) return false;
             try {
@@ -174,17 +194,20 @@ public class PipelineProcessor {
     public void cleanupExpiredTasks() {
         int retentionHours = Math.max(1, properties.getTaskRetentionHours());
         long cutoff = System.currentTimeMillis() - retentionHours * 3600_000L;
-        synchronized (lifecycleLock) {
-            for (String id : store.createdBefore(cutoff)) {
-                try {
-                    if (deleteTask(id)) log.info("已清理过期任务: {}", id);
-                } catch (TaskStorageException e) {
-                    log.warn("任务清理待重试: {}", id, e);
-                } catch (IllegalStateException e) {
-                    log.debug("任务在清理时正在运行，跳过: {}", id);
-                }
+        for (String id : store.createdBefore(cutoff)) {
+            try {
+                if (deleteTask(id)) log.info("已清理过期任务: {}", id);
+            } catch (TaskStorageException e) {
+                log.warn("任务清理待重试: {}", id, e);
+            } catch (IllegalStateException e) {
+                log.debug("任务在清理时正在运行，跳过: {}", id);
             }
-            files.cleanupOrphanDirs(store.taskIds(), retentionHours);
+        }
+        for (Path orphan : files.findOrphanDirs(store.taskIds())) {
+            String id = orphan.getFileName().toString();
+            synchronized (taskLock(id)) {
+                if (store.progress(id) == null) files.cleanupOrphanDir(orphan, cutoff);
+            }
         }
     }
 

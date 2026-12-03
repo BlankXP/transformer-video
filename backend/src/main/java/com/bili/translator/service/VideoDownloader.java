@@ -47,13 +47,18 @@ public class VideoDownloader {
                     "-f", "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
                     "--merge-output-format", "mp4", "--no-simulate", "--progress", "--newline",
                     "--print", "after_move:" + OUTPUT + "%(filepath)s", "--", validatedUrl));
+            var output = new ArrayList<String>(2);
             var result = run(args, Duration.ofSeconds(limits.getMaxVideoDuration() * 4L + 600), line -> {
+                if (line.startsWith(OUTPUT) && output.size() < 2) {
+                    output.add(line.substring(OUTPUT.length()).strip());
+                }
                 var matcher = PERCENT.matcher(line);
                 if (progress != null && line.startsWith("[download]") && matcher.find()) {
                     progress.accept(Math.min(1.0f, Float.parseFloat(matcher.group(1)) / 100), "下载视频");
                 }
             });
-            Path downloaded = Path.of(singleOutput(result, OUTPUT, "下载未产生唯一的视频产物")).toAbsolutePath().normalize();
+            Path downloaded = Path.of(uniqueValue(result, output, "下载未产生唯一的视频产物"))
+                    .toAbsolutePath().normalize();
             if (!taskDir.equals(downloaded.getParent()) || !downloaded.getFileName().toString().startsWith(prefix)) {
                 throw new IOException("下载产物路径无效");
             }
@@ -103,6 +108,10 @@ public class VideoDownloader {
     private static String singleOutput(ProcessRunner.ProcessResult result, String prefix, String message) throws IOException {
         List<String> values = result.output().lines().filter(line -> line.startsWith(prefix))
                 .map(line -> line.substring(prefix.length()).strip()).toList();
+        return uniqueValue(result, values, message);
+    }
+
+    private static String uniqueValue(ProcessRunner.ProcessResult result, List<String> values, String message) throws IOException {
         if (!result.isSuccess() || values.size() != 1 || values.get(0).isEmpty()) throw new IOException(message);
         return values.get(0);
     }

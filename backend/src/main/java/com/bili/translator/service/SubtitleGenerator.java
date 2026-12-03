@@ -48,7 +48,6 @@ public class SubtitleGenerator {
         if (cues == null || cues.isEmpty() || cues.size() > 20_000) throw new IllegalArgumentException("字幕条数必须在 1 至 20000 之间");
         long lastStart = -1;
         int totalCharacters = 0;
-        double maxSeconds = duration > 0 && Double.isFinite(duration) ? Math.min(configuredMaximum, duration + 1) : configuredMaximum;
         for (int i = 0; i < cues.size(); i++) {
             var cue = cues.get(i);
             if (cue == null || cue.getIndex() != i + 1 || cue.getSourceText() == null || cue.getSourceText().isBlank()
@@ -57,12 +56,23 @@ public class SubtitleGenerator {
             }
             long start = parseTime(cue.getStartTime());
             long end = parseTime(cue.getEndTime());
-            if (start < lastStart || end <= start || end > Math.ceil(maxSeconds * 1000)) {
+            if (start < lastStart || end <= start || end > configuredMaximum * 1000L) {
                 throw new IllegalArgumentException("第 " + (i + 1) + " 条字幕的时间范围无效");
             }
             lastStart = start;
             totalCharacters += cue.getSourceText().length() + cue.getTranslatedText().length();
             if (totalCharacters > 1_500_000) throw new IllegalArgumentException("字幕总文本超过上限");
+        }
+        validateEditDuration(cues, duration, configuredMaximum);
+    }
+
+    public static void validateEditDuration(List<SubtitleEntry> cues, double duration, int configuredMaximum) {
+        if (duration <= 0 || !Double.isFinite(duration) || duration + 1 >= configuredMaximum) return;
+        long limitMillis = (long) Math.ceil((duration + 1) * 1000);
+        for (SubtitleEntry cue : cues) {
+            if (parseTime(cue.getEndTime()) > limitMillis) {
+                throw new IllegalArgumentException("第 " + cue.getIndex() + " 条字幕的时间范围无效");
+            }
         }
     }
 

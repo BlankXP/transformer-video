@@ -22,11 +22,26 @@ final class TaskFiles {
     static Path resolveArtifact(Path directory, String value) {
         if (!hasValue(value)) return null;
         try {
-            Path path = Path.of(value).toAbsolutePath().normalize();
-            return directory.equals(path.getParent()) ? path : null;
+            // 历史快照可能来自另一个工作目录或操作系统。
+            String portable = value.replace('\\', '/');
+            int separator = portable.lastIndexOf('/');
+            if (separator >= 0) {
+                String parent = portable.substring(0, separator);
+                boolean absolute = portable.startsWith("/") || portable.matches("^[A-Za-z]:/.*");
+                if (!absolute || !parent.endsWith("/" + directory.getFileName())) return null;
+            }
+            String filename = portable.substring(separator + 1);
+            if (filename.isEmpty() || filename.equals(".") || filename.equals("..")) return null;
+            Path file = Path.of(filename);
+            return file.getRoot() == null && file.getNameCount() == 1 ? directory.resolve(file) : null;
         } catch (InvalidPathException e) {
             return null;
         }
+    }
+
+    static String artifactName(Path directory, String value) {
+        Path file = resolveArtifact(directory, value);
+        return file == null ? null : file.getFileName().toString();
     }
 
     static boolean isNonempty(Path path) {

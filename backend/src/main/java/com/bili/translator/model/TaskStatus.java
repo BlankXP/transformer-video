@@ -9,6 +9,15 @@ public class TaskStatus {
     private TaskResult result;
     private ProcessRequest request;
     private long createdAt;
+    private int schemaVersion;
+
+    public int getSchemaVersion() {
+        return schemaVersion;
+    }
+
+    public void setSchemaVersion(int schemaVersion) {
+        this.schemaVersion = schemaVersion;
+    }
 
     public String getTaskId() {
         return taskId;

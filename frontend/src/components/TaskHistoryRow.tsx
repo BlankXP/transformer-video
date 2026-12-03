@@ -1,18 +1,5 @@
 import type { TaskStage, TaskSummary } from "../types";
-import { isRetryableStage } from "../types";
-
-const STAGE_LABELS: Record<TaskStage, string> = {
-  downloading: "下载视频",
-  extracting_audio: "提取音频",
-  recognizing: "语音识别",
-  translating: "翻译字幕",
-  generating_subtitle: "生成字幕",
-  burning_subtitle: "烧录字幕",
-  completed: "已完成",
-  partial: "部分完成",
-  no_speech: "无可用语音",
-  failed: "失败",
-};
+import { isRetryableStage, STAGE_LABELS } from "../types";
 
 const dateFormat = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit",

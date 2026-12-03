@@ -1,6 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createTaskRequests, loadTaskDetail, saveTaskSubtitles } from "../src/hooks/taskRequests.ts";
+import { createTaskRequests, loadTaskDetail, refreshTaskDetail, saveTaskSubtitles } from "../src/hooks/taskRequests.ts";
+
+test("terminal detail is published after a transient failure", async () => {
+  let attempts = 0;
+  const published = [];
+  await refreshTaskDetail("finished", new AbortController().signal, async id => {
+    if (++attempts === 1) throw new Error("temporary");
+    return { task_id: id, stage: "completed" };
+  }, detail => published.push(detail.stage), [0], () => true);
+  assert.equal(attempts, 2);
+  assert.deepEqual(published, ["completed"]);
+});
+
+test("switching tasks cancels a detail retry during backoff", async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  const detail = refreshTaskDetail("old", controller.signal, async () => {
+    attempts++;
+    throw new Error("temporary");
+  }, () => assert.fail("received cancelled detail"), [500], () => true);
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  await assert.rejects(detail, { name: "AbortError" });
+  assert.equal(attempts, 1);
+});
 
 test("a late detail response cannot replace the current task or its subtitles", async () => {
   const requests = createTaskRequests();

@@ -24,7 +24,7 @@ FROM backend-source AS backend-test
 RUN mvn -B -s maven-settings.xml test
 
 FROM backend-source AS build
-COPY --from=frontend-build /fe/dist ./src/main/resources/static
+COPY --from=frontend-build /fe/dist ./target/generated-frontend
 # Package with backend tests enabled and require the frontend lint/test stage.
 RUN --mount=from=frontend-lint,source=/fe,target=/frontend-check,ro \
     mvn -B -s maven-settings.xml package

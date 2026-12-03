@@ -1,6 +1,7 @@
 package com.bili.translator.controller;
 
-import com.bili.translator.config.JwtAuthFilter;
+import com.bili.translator.config.JwtAuthInterceptor;
+import com.bili.translator.config.JwtAuthInterceptor.AllowWithoutJwt;
 import com.bili.translator.model.ProcessRequest;
 import com.bili.translator.model.TaskDetail;
 import com.bili.translator.model.TaskArtifact;
@@ -163,9 +164,10 @@ public class VideoController {
     }
 
     @GetMapping("/{taskId}/stream")
+    @AllowWithoutJwt
     public ResponseEntity<StreamingResponseBody> streamVideo(@PathVariable String taskId, HttpServletRequest request,
                                                              @RequestParam(required = false) String ticket) {
-        if (!Boolean.TRUE.equals(request.getAttribute(JwtAuthFilter.AUTHENTICATED))
+        if (!Boolean.TRUE.equals(request.getAttribute(JwtAuthInterceptor.AUTHENTICATED))
                 && !taskAccess.permits(ticket, taskId, TaskAccessService.Purpose.PREVIEW)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).header(HttpHeaders.CACHE_CONTROL, "no-store").build();
         }

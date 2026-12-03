@@ -70,7 +70,7 @@ final class TaskCheckpoints {
 
     static boolean hasMissingPublishedMedia(TaskResult result, Path dir) {
         return result == null
-                || !isNonempty(dir.resolve("video.mp4"))
+                || !isNonempty(resolveArtifact(dir, result.getVideoPath()))
                 || hasValue(result.getSrtPath()) && !isNonempty(resolveArtifact(dir, result.getSrtPath()))
                 || hasValue(result.getRecognizedTextPath()) && !isNonempty(resolveArtifact(dir, result.getRecognizedTextPath()))
                 || hasValue(result.getBurnedVideoPath()) && !isNonempty(resolveArtifact(dir, result.getBurnedVideoPath()));

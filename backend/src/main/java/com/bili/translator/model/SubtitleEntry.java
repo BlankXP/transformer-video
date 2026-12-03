@@ -1,5 +1,7 @@
 package com.bili.translator.model;
 
+import java.util.Objects;
+
 public class SubtitleEntry {
     public SubtitleEntry() {}
 
@@ -55,5 +57,11 @@ public class SubtitleEntry {
 
     public void setTranslatedText(String translatedText) {
         this.translatedText = translatedText;
+    }
+
+    public boolean hasSameContent(SubtitleEntry other) {
+        return other != null && index == other.index && Objects.equals(startTime, other.startTime)
+                && Objects.equals(endTime, other.endTime) && Objects.equals(sourceText, other.sourceText)
+                && Objects.equals(translatedText, other.translatedText);
     }
 }

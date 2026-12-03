@@ -3,6 +3,7 @@ package com.bili.translator.pipeline;
 import com.bili.translator.config.AppProperties;
 import com.bili.translator.model.ProcessRequest;
 import com.bili.translator.model.SubtitleEntry;
+import com.bili.translator.model.TaskArtifact;
 import com.bili.translator.model.TaskProgress;
 import com.bili.translator.model.TaskResult;
 import com.bili.translator.model.TaskSummary;
@@ -31,9 +32,39 @@ class TaskStoreTest {
     }
 
     @Test
+    void validatesNestedDataBeforeSelectingThePrimarySnapshot() throws Exception {
+        String id = fixture("00000000-0000-0000-0000-000000000011", 42);
+        String another = fixture("00000000-0000-0000-0000-000000000012", 43);
+        Path primary = root.resolve(id).resolve("task_meta.json");
+        Files.copy(primary, primary.resolveSibling("task_meta.json.bak"));
+        Files.writeString(primary, """
+                {"task_id":"%s","stage":"failed","created_at":500,"result":{"issues":[null]}}
+                """.formatted(id));
+        store.load();
+        assertThat(store.detail(id).createdAt()).isEqualTo(42);
+        assertThat(store.detail(another).createdAt()).isEqualTo(43);
+    }
+
+    @Test
+    void restoresAndMigratesAnAbsoluteArtifactPathFromAnotherRoot() throws Exception {
+        String id = "00000000-0000-0000-0000-000000000013";
+        Path task = Files.createDirectory(root.resolve(id));
+        Path video = Files.writeString(task.resolve("video.mp4"), "video");
+        Path primary = Files.writeString(task.resolve("task_meta.json"), """
+                {"task_id":"%s","stage":"completed","result":{"video_path":"/old/root/%s/video.mp4"}}
+                """.formatted(id, id));
+        store.load();
+        assertThat(store.detail(id).stage()).isEqualTo(COMPLETED);
+        assertThat(store.detail(id).hasVideo()).isTrue();
+        assertThat(store.artifact(id, TaskArtifact.VIDEO)).isEqualTo(video).exists();
+        assertThat(new ObjectMapper().readTree(primary.toFile()).path("result").path("video_path").asText())
+                .isEqualTo("video.mp4");
+    }
+
+    @Test
     void publishesIndependentSnapshotsAndAnAtomicProgressView() throws Exception {
         ProcessRequest request = request("BV1xx411c7mD");
-        var working = store.create(request);
+        var working = store.create(java.util.UUID.randomUUID().toString(), request);
         String id = working.getTaskId();
         request.setUrl("other video");
 
@@ -77,7 +108,7 @@ class TaskStoreTest {
         assertThat(page.items()).extracting(TaskSummary::taskId).containsExactly(first, boundary);
         assertThat(page.nextCursor()).isNotBlank();
 
-        String inserted = store.create(request("av170001")).getTaskId();
+        String inserted = store.create(java.util.UUID.randomUUID().toString(), request("av170001")).getTaskId();
         store.remove(boundary);
         var next = store.page(2, page.nextCursor());
         assertThat(next.items()).extracting(TaskSummary::taskId).containsExactly(tied, last);
@@ -94,7 +125,7 @@ class TaskStoreTest {
 
     @Test
     void interruptedReplacementLeavesTheLastCompleteSnapshotAndIgnoresTemporaryFiles() throws Exception {
-        var task = store.create(request("av170001"));
+        var task = store.create(java.util.UUID.randomUUID().toString(), request("av170001"));
         String id = task.getTaskId();
         Path dir = root.resolve(id);
         task.setStage(FAILED);

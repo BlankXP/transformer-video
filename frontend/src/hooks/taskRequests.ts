@@ -27,6 +27,36 @@ export async function loadTaskDetail(
   publish(detail);
 }
 
+export async function refreshTaskDetail(
+  taskId: string,
+  signal: AbortSignal,
+  load: (id: string, signal: AbortSignal) => Promise<TaskDetail>,
+  publish: (detail: TaskDetail) => void,
+  delays: readonly number[],
+  canRetry: (error: unknown) => boolean,
+) {
+  for (const delay of [...delays, null]) {
+    try {
+      const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+      await loadTaskDetail(taskId, requestSignal, load, publish);
+      requestSignal.throwIfAborted();
+      return;
+    } catch (error) {
+      if (signal.aborted || delay === null || !canRetry(error)) throw error;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(finish, delay);
+        function finish() {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", finish);
+          resolve();
+        }
+        signal.addEventListener("abort", finish, { once: true });
+      });
+      signal.throwIfAborted();
+    }
+  }
+}
+
 type SaveResult = { task_id: string; message: string };
 
 export async function saveTaskSubtitles(

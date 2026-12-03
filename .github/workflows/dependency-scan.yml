@@ -60,6 +60,20 @@ jobs:
           persist-credentials: false
       - name: Build and test runtime image
         run: docker build --file backend/Dockerfile --build-arg NPM_REGISTRY --build-arg MAVEN_MIRROR_URL --build-arg UBUNTU_APT_MIRROR --tag bili-translator:scan .
+      - name: Smoke test the packaged application with a writable mount
+        run: |
+          task_dir=$(mktemp -d)
+          sudo chown 10001:10001 "$task_dir"
+          password=$(openssl rand -hex 16)
+          secret=$(openssl rand -hex 32)
+          container_id=$(docker run -d --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges +            --mount "type=bind,source=$task_dir,target=/app/temp" --publish 127.0.0.1::8000 +            --env "AUTH_PASSWORD=$password" --env "JWT_SECRET=$secret" bili-translator:scan)
+          trap 'docker logs "$container_id"; docker rm -f "$container_id" >/dev/null; sudo rmdir "$task_dir"' EXIT
+          base="http://$(docker port "$container_id" 8000/tcp)"
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-connrefused --max-time 3 +            "$base/actuator/health/readiness"
+          asset=$(curl --fail --silent --show-error --max-time 3 "$base/" +            | python3 -c 'import re, sys; print(re.search(r"src=\"(/assets/[^\"]+\.js)\"", sys.stdin.read()).group(1))')
+          curl --fail --silent --show-error --max-time 3 "$base$asset" -o /dev/null
+          token=$(curl --fail --silent --show-error --max-time 3 -H 'Content-Type: application/json' +            --data "{\"username\":\"admin\",\"password\":\"$password\"}" "$base/api/auth/login" +            | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')
+          curl --fail --silent --show-error --max-time 3 -H "Authorization: Bearer $token" +            "$base/api/video/tasks/page"
       - name: Verify Tomcat CVE-2026-133325 does not affect the runtime
         id: tomcat_vex
         run: |

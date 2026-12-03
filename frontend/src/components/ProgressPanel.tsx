@@ -1,22 +1,15 @@
 import type { TaskStage } from "../types";
-import { isTerminalStage } from "../types";
+import { isTerminalStage, PIPELINE_STAGES, STAGE_LABELS } from "../types";
 
 interface Props {
   stage: TaskStage | null;
   progress: number;
   message: string;
+  translateSubtitles?: boolean;
+  completedSteps?: TaskStage[];
 }
 
-const STAGES: { key: TaskStage; label: string }[] = [
-  { key: "downloading", label: "下载视频" },
-  { key: "extracting_audio", label: "提取音频" },
-  { key: "recognizing", label: "语音识别" },
-  { key: "translating", label: "翻译字幕" },
-  { key: "generating_subtitle", label: "生成字幕" },
-  { key: "burning_subtitle", label: "烧录字幕" },
-];
-
-function ProgressPanel({ stage, progress, message }: Props) {
+function ProgressPanel({ stage, progress, message, translateSubtitles, completedSteps }: Props) {
   if (!stage) {
     return (
       <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
@@ -25,8 +18,8 @@ function ProgressPanel({ stage, progress, message }: Props) {
     );
   }
 
-  const stageIndex = STAGES.findIndex((s) => s.key === stage);
-  const isCompleted = stage === "completed";
+  const stageIndex = PIPELINE_STAGES.findIndex(step => step === stage);
+  const visibleStages = translateSubtitles === false ? PIPELINE_STAGES.slice(0, 1) : PIPELINE_STAGES;
   const isFailed = stage === "failed";
   const terminal = isTerminalStage(stage);
   const percent = Math.min(100, Math.max(0, Math.round(progress * 100)));
@@ -34,18 +27,18 @@ function ProgressPanel({ stage, progress, message }: Props) {
   return (
     <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 space-y-3">
       <h3 className="text-sm font-semibold text-gray-700">处理进度</h3>
-      {STAGES.map((s, i) => {
-        const isDone = isCompleted || i < stageIndex;
-        const isCurrent = s.key === stage && !isCompleted && !isFailed;
+      {visibleStages.map((step, i) => {
+        const isDone = terminal && completedSteps ? completedSteps.includes(step) : i < stageIndex;
+        const isCurrent = step === stage && !terminal;
         return (
-          <div key={s.key} aria-current={isCurrent ? "step" : undefined} className="flex items-center gap-2">
+          <div key={step} aria-current={isCurrent ? "step" : undefined} className="flex items-center gap-2">
             <span aria-hidden="true" className={`w-5 h-5 flex items-center justify-center rounded-full text-xs ${
               isDone ? "bg-green-500 text-white" : isCurrent ? "bg-blue-500 text-white animate-pulse" : "bg-gray-200 text-gray-400"
             }`}>
               {isDone ? "✓" : i + 1}
             </span>
             <span className={`text-sm ${isDone ? "text-green-600" : isCurrent ? "text-blue-600 font-medium" : "text-gray-400"}`}>
-              {s.label}
+              {STAGE_LABELS[step]}
             </span>
           </div>
         );

@@ -10,9 +10,12 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
@@ -23,6 +26,8 @@ public class FileManager {
     private static final String DELETING = ".bili-delete";
     private final Path root;
     private final AppProperties properties;
+    private final Object usageLock = new Object();
+    private volatile DiskUsage sampledUsage;
 
     public FileManager(AppProperties properties) {
         this.properties = properties;
@@ -36,18 +41,49 @@ public class FileManager {
             if (Files.getFileStore(root).getUsableSpace() < properties.getMinFreeBytes()) {
                 throw new DiskBudgetExceeded("磁盘剩余空间不足");
             }
-            if (sizeOfTask(dir) > properties.getMaxTaskBytes()) throw new DiskBudgetExceeded("任务临时文件超过配额");
-            long total = 0;
-            try (var dirs = Files.list(root)) {
-                for (Path task : dirs.filter(this::isOwned).toList()) {
-                    total += sizeOfTask(task);
-                    if (total > properties.getMaxTempBytes()) throw new DiskBudgetExceeded("临时存储超过全局配额");
-                }
+            long taskSize = sizeOfTask(dir);
+            if (taskSize > properties.getMaxTaskBytes()) throw new DiskBudgetExceeded("任务临时文件超过配额");
+            DiskUsage usage = diskUsage(dir, taskSize);
+            if (usage.total() - usage.byTask().getOrDefault(dir, 0L) + taskSize > properties.getMaxTempBytes()) {
+                throw new DiskBudgetExceeded("临时存储超过全局配额");
             }
         } catch (IOException e) {
             throw new DiskBudgetExceeded("无法检查临时存储配额", e);
         }
     }
+
+    private DiskUsage diskUsage(Path currentTask, long currentSize) throws IOException {
+        DiskUsage sample = sampledUsage;
+        if (fresh(sample)) return sample;
+        synchronized (usageLock) {
+            sample = sampledUsage;
+            if (fresh(sample)) return sample;
+            Map<Path, Long> byTask = new HashMap<>();
+            long total = 0;
+            try (var dirs = Files.list(root)) {
+                for (Path task : dirs.filter(this::isOwned).toList()) {
+                    long size = task.equals(currentTask) ? currentSize : sizeOfTask(task);
+                    byTask.put(task, size);
+                    total += size;
+                }
+            }
+            sample = new DiskUsage(System.nanoTime(), total, Map.copyOf(byTask));
+            sampledUsage = sample;
+            return sample;
+        }
+    }
+
+    private static boolean fresh(DiskUsage sample) {
+        return sample != null && System.nanoTime() - sample.sampledAt() < TimeUnit.SECONDS.toNanos(1);
+    }
+
+    public void invalidateDiskUsage() {
+        synchronized (usageLock) {
+            sampledUsage = null;
+        }
+    }
+
+    private record DiskUsage(long sampledAt, long total, Map<Path, Long> byTask) {}
 
     private long sizeOfTask(Path dir) throws IOException {
         long bytes = 0;
@@ -73,6 +109,11 @@ public class FileManager {
 
     @PostConstruct
     public void init() throws IOException {
+        verifyRoot();
+        Files.delete(Files.createTempFile(root, ".startup-write-", ".tmp"));
+    }
+
+    private void verifyRoot() throws IOException {
         if (root.getParent() == null) throw new IOException("任务存储必须使用专用子目录");
         Files.createDirectories(root);
         if (!root.toRealPath().equals(root)) throw new IOException("任务存储目录不能通过链接访问");
@@ -84,7 +125,7 @@ public class FileManager {
     }
 
     public void initializeTaskDir(String taskId) throws IOException {
-        init();
+        verifyRoot();
         Path dir = getTaskDir(taskId);
         Files.createDirectory(dir);
         Files.createFile(dir.resolve(OWNER));
@@ -146,6 +187,7 @@ public class FileManager {
         try {
             Files.delete(owner);
             Files.delete(dir);
+            invalidateDiskUsage();
         } catch (IOException e) {
             if (isTaskDirectory(dir)) {
                 adoptTaskDirectory(dir);
@@ -155,24 +197,26 @@ public class FileManager {
         }
     }
 
-    public void cleanupOrphanDirs(Set<String> known, int retentionHours) {
-        long cutoff = System.currentTimeMillis() - retentionHours * 3600_000L;
+    public List<Path> findOrphanDirs(Set<String> known) {
         try (var dirs = Files.list(root)) {
-            List<Path> candidates = dirs.filter(this::isOwned)
+            return dirs.filter(this::isOwned)
                     .filter(dir -> !known.contains(dir.getFileName().toString())).toList();
-            for (Path dir : candidates) {
-                try {
-                    if (!deletionPending(dir)) {
-                        if (Files.getLastModifiedTime(dir, NOFOLLOW_LINKS).toMillis() >= cutoff) continue;
-                        markForDeletion(dir.getFileName().toString());
-                    }
-                    finishDeletion(dir);
-                } catch (IOException e) {
-                    log.warn("任务目录待重新清理: {}", dir.getFileName(), e);
-                }
-            }
         } catch (IOException e) {
             log.warn("扫描待清理任务失败", e);
+            return List.of();
+        }
+    }
+
+    public void cleanupOrphanDir(Path dir, long cutoff) {
+        try {
+            if (!isOwned(dir)) return;
+            if (!deletionPending(dir)) {
+                if (Files.getLastModifiedTime(dir, NOFOLLOW_LINKS).toMillis() >= cutoff) return;
+                markForDeletion(dir.getFileName().toString());
+            }
+            finishDeletion(dir);
+        } catch (IOException e) {
+            log.warn("任务目录待重新清理: {}", dir.getFileName(), e);
         }
     }
 

@@ -33,6 +33,29 @@ class PipelinePartialResultTest {
     private boolean burnCheckpointWriteFails;
 
     @Test
+    void identicalEditsKeepThePublishedRevisionAndBurn() {
+        var pipeline = pipeline();
+        String id = start(pipeline);
+        var original = pipeline.detail(id);
+        Path burned = pipeline.artifact(id, TaskArtifact.BURNED);
+        assertThat(pipeline.updateSubtitles(id, original.subtitleRevision(), original.subtitles())).isTrue();
+        assertThat(pipeline.detail(id).subtitleRevision()).isEqualTo(original.subtitleRevision());
+        assertThat(pipeline.progress(id).stage()).isEqualTo(TaskStage.COMPLETED);
+        assertThat(pipeline.artifact(id, TaskArtifact.BURNED)).isEqualTo(burned).exists();
+    }
+
+    @Test
+    void aDeliberatelyBlankTranslationKeepsItsStateAfterRestart() {
+        var pipeline = pipeline();
+        String id = start(pipeline);
+        var original = pipeline.detail(id);
+        original.subtitles().get(0).setTranslatedText("");
+        assertThat(pipeline.updateSubtitles(id, original.subtitleRevision(), original.subtitles())).isTrue();
+        assertThat(pipeline.retry(id)).isTrue();
+        assertThat(pipeline().progress(id).stage()).isEqualTo(TaskStage.COMPLETED);
+    }
+
+    @Test
     void failedBurnKeepsSrtAndRetryOnlyRunsBurn() {
         burnFails = true;
         PipelineProcessor pipeline = pipeline();

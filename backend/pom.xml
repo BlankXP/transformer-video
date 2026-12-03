@@ -19,6 +19,7 @@
     <properties>
         <java.version>17</java.version>
         <tomcat.version>11.0.29</tomcat.version>
+        <frontend.dist>${project.build.directory}/generated-frontend</frontend.dist>
     </properties>
 
     <dependencies>
@@ -87,6 +88,18 @@
     </dependencies>
 
     <build>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+                <excludes>
+                    <exclude>static/**</exclude>
+                </excludes>
+            </resource>
+            <resource>
+                <directory>${frontend.dist}</directory>
+                <targetPath>app-frontend</targetPath>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

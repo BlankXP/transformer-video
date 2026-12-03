@@ -5,9 +5,10 @@ import org.springframework.stereotype.Service;
 
 import java.nio.file.Path;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 一次性下载票据。
@@ -23,21 +24,24 @@ public class AccessTicketService {
 
 
     /** 票据有效期：只够浏览器发起一次下载 */
-    private static final long TTL_MILLIS = 120_000L;
+    private static final long TTL_SECONDS = 120;
+    private static final long TTL_NANOS = TimeUnit.SECONDS.toNanos(TTL_SECONDS);
 
-    /** 超过这个数量才触发惰性清理，避免每次申请都扫一遍 */
-    private static final int PURGE_THRESHOLD = 64;
+    private static final int MAX_TICKETS = 2048;
 
-    private final Map<String, Ticket> tickets = new ConcurrentHashMap<>();
+    private final Map<String, Ticket> tickets = new LinkedHashMap<>();
 
-    public record Ticket(String taskId, TaskArtifact kind, Path path, long expiresAt) {
+    public record Ticket(String taskId, TaskArtifact kind, Path path, long deadline) {
     }
 
     /** 申请票据，返回不可枚举的票据 ID */
-    public String issue(String taskId, TaskArtifact kind, Path path) {
-        purgeIfNeeded();
+    public synchronized String issue(String taskId, TaskArtifact kind, Path path) {
+        long now = System.nanoTime();
+        var pending = tickets.values().iterator();
+        while (pending.hasNext() && now - pending.next().deadline() >= 0) pending.remove();
+        if (tickets.size() >= MAX_TICKETS) return null;
         String id = UUID.randomUUID().toString();
-        tickets.put(id, new Ticket(taskId, kind, path, System.currentTimeMillis() + TTL_MILLIS));
+        tickets.put(id, new Ticket(taskId, kind, path, now + TTL_NANOS));
         return id;
     }
 
@@ -46,7 +50,7 @@ public class AccessTicketService {
      *
      * @return null 表示票据不存在、已被使用或已过期
      */
-    public Ticket consume(String id) {
+    public synchronized Ticket consume(String id) {
         if (id == null || id.isBlank()) {
             return null;
         }
@@ -54,22 +58,14 @@ public class AccessTicketService {
         if (ticket == null) {
             return null;
         }
-        if (ticket.expiresAt() < System.currentTimeMillis()) {
+        if (System.nanoTime() - ticket.deadline() >= 0) {
             return null;
         }
         return ticket;
     }
 
     public long ttlSeconds() {
-        return TTL_MILLIS / 1000;
+        return TTL_SECONDS;
     }
 
-    /** 惰性清理过期票据：只在申请时检查，不额外开线程 */
-    private void purgeIfNeeded() {
-        if (tickets.size() < PURGE_THRESHOLD) {
-            return;
-        }
-        long now = System.currentTimeMillis();
-        tickets.entrySet().removeIf(entry -> entry.getValue().expiresAt() < now);
-    }
 }

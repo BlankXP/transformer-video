@@ -93,6 +93,9 @@
 ```bash
 cd backend
 cp .env.example .env          # 填入 DASHSCOPE_API_KEY、AUTH_PASSWORD、JWT_SECRET
+set -a
+. ./.env
+set +a
 mvn spring-boot:run           # 默认端口 8000
 
 cd frontend
@@ -105,15 +108,15 @@ npm run dev                   # 默认代理 /api、/ws 到 http://localhost:800
 ### 本地验证单 jar（模拟线上形态）
 
 ```bash
-cd frontend && npm ci && npm run lint -- --max-warnings=0 && npm test && npm run build
-mkdir -p ../backend/src/main/resources/static
-cp -r dist/* ../backend/src/main/resources/static/
+cd frontend
+npm ci
+npm run package:standalone
 
-cd ../backend && mvn package
+cd ../backend
 java -jar target/bili-translator-0.0.1-SNAPSHOT.jar   # 访问 http://localhost:8000
 ```
 
-`static/` 是构建产物，已在 `.gitignore` 中忽略；每次改前端都要重新拷一次。
+启动前按上节导出 `backend/.env` 中的变量。在 `frontend/` 执行 `npm run start:standalone` 可以构建前端并直接启动同源应用。两个命令都从当前源码生成前端资源。
 
 ## Docker 部署
 

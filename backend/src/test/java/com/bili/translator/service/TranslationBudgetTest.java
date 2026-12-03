@@ -14,6 +14,24 @@ import static org.assertj.core.api.Assertions.*;
 
 class TranslationBudgetTest {
     @Test
+    void longProviderCooldownImmediatelyUsesTheFallback() throws Exception {
+        var props = configured();
+        props.setOpenrouterApiKey("fixture");
+        var calls = new java.util.ArrayList<Boolean>();
+        var service = new TranslatorService(props) {
+            @Override List<String> callModel(boolean fallback, String prompt, int count, Duration timeout) {
+                calls.add(fallback);
+                if (!fallback) throw new ProviderFailure(FailureKind.RATE_LIMITED, 120);
+                return Collections.nCopies(count, "fallback translation");
+            }
+        };
+        var report = service.translate(List.of(source(0)), "en", null, null);
+        assertThat(calls).containsExactly(false, true);
+        assertThat(report.issues()).isEmpty();
+        assertThat(report.items().get(0).getTranslatedText()).isEqualTo("fallback translation");
+    }
+
+    @Test
     void credentialRejectionStopsTheProviderWithoutSplittingOrRetrying() throws Exception {
         AtomicInteger calls = new AtomicInteger();
         var service = new TranslatorService(configured()) {

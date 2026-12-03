@@ -36,6 +36,7 @@ public class TranslatorService {
     private static final MediaType JSON = MediaType.get("application/json");
     private final AppProperties properties;
     private final OkHttpClient httpClient = new OkHttpClient.Builder().connectTimeout(Duration.ofSeconds(15))
+            .readTimeout(Duration.ofSeconds(60))
             .callTimeout(Duration.ofSeconds(60)).retryOnConnectionFailure(false).followRedirects(false).build();
     private final ObjectMapper mapper = new ObjectMapper();
 
@@ -80,6 +81,7 @@ public class TranslatorService {
                     try {
                         translatePrimary(batch, targetLanguage, budget, translations);
                     } catch (ProviderFailure e) {
+                        if (e.kind == FailureKind.RATE_LIMITED) failureCode = "translation_rate_limited";
                         primaryAvailable = e.kind == FailureKind.INVALID_RESULT;
                         if (fallbackAvailable) {
                             List<SpeechRecognitionService.RecognizedItem> missing = batch.stream()
@@ -94,6 +96,7 @@ public class TranslatorService {
                 failureCode = "translation_budget";
                 break;
             } catch (ProviderFailure e) {
+                if (e.kind == FailureKind.RATE_LIMITED) failureCode = "translation_rate_limited";
                 fallbackAvailable = e.kind == FailureKind.INVALID_RESULT;
                 log.warn("翻译回退失败: type={}", e.kind);
             }
@@ -114,7 +117,7 @@ public class TranslatorService {
     }
 
     private void translatePrimary(List<SpeechRecognitionService.RecognizedItem> batch, String target,
-                                  ExternalCallBudget budget, Map<Cue, String> translations) {
+                                  ExternalCallBudget budget, Map<Cue, String> translations) throws InterruptedException {
         try {
             putTranslations(batch, callPrimaryWithRetry(prompt(batch, target), batch.size(), budget), translations);
         } catch (ProviderFailure e) {
@@ -133,11 +136,22 @@ public class TranslatorService {
         }
     }
 
-    private List<String> callPrimaryWithRetry(String prompt, int count, ExternalCallBudget budget) {
+    private List<String> callPrimaryWithRetry(String prompt, int count, ExternalCallBudget budget)
+            throws InterruptedException {
         try {
             return callModel(false, prompt, count, budget.claim(Duration.ofSeconds(60)));
         } catch (ProviderFailure e) {
-            if (e.kind != FailureKind.TRANSIENT || Thread.currentThread().isInterrupted()) throw e;
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            if (e.kind == FailureKind.RATE_LIMITED) {
+                long delay = e.retryAfterSeconds;
+                // 优先切到回退服务，避免为供应商的长冷却时间占用工作线程。
+                if (delay > 5 || budget.timeLeft(Duration.ofSeconds(10)).compareTo(Duration.ofSeconds(delay)) <= 0) {
+                    throw e;
+                }
+                TimeUnit.SECONDS.sleep(delay);
+            } else if (e.kind != FailureKind.TRANSIENT) {
+                throw e;
+            }
             return callModel(false, prompt, count, budget.claim(Duration.ofSeconds(60)));
         }
     }
@@ -188,6 +202,7 @@ public class TranslatorService {
 
         try (Response response = call.execute()) {
             int code = response.code();
+            if (code == 429) throw new ProviderFailure(FailureKind.RATE_LIMITED, retryAfterSeconds(response));
             if (!response.isSuccessful()) {
                 throw new ProviderFailure(code == 408 || code >= 500
                         ? FailureKind.TRANSIENT : FailureKind.PERMANENT);
@@ -213,13 +228,35 @@ public class TranslatorService {
         }
     }
 
-    enum FailureKind { PERMANENT, TRANSIENT, INVALID_RESULT }
+    private static long retryAfterSeconds(Response response) {
+        String value = response.header("Retry-After");
+        if (value == null) return 1;
+        try {
+            return Math.max(1, Long.parseLong(value.strip()));
+        } catch (NumberFormatException e) {
+            try {
+                var retryAt = java.time.ZonedDateTime.parse(value, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME);
+                return Math.max(1, Duration.between(java.time.Instant.now(), retryAt.toInstant()).toSeconds() + 1);
+            } catch (java.time.format.DateTimeParseException ignored) {
+                return 1;
+            }
+        }
+    }
+
+    enum FailureKind { PERMANENT, TRANSIENT, INVALID_RESULT, RATE_LIMITED }
 
     static final class ProviderFailure extends RuntimeException {
         private final FailureKind kind;
+        private final long retryAfterSeconds;
+
         ProviderFailure(FailureKind kind) {
+            this(kind, 0);
+        }
+
+        ProviderFailure(FailureKind kind, long retryAfterSeconds) {
             super("翻译服务调用失败");
             this.kind = kind;
+            this.retryAfterSeconds = retryAfterSeconds;
         }
     }
 

@@ -49,7 +49,8 @@ class MediaResourceLimitsTest {
                         assertThat(args).contains("--max-filesize", "--playlist-items", "1");
                         Path actual = Path.of(args.get(args.indexOf("-o") + 1).replace("%(ext)s", "mp4"));
                         Files.writeString(actual, "current");
-                        yield new ProcessRunner.ProcessResult(0, "BILI_FILE:" + actual);
+                        lines.accept("BILI_FILE:" + actual);
+                        yield new ProcessRunner.ProcessResult(0, "x".repeat(256 * 1024));
                     }
                     default -> new ProcessRunner.ProcessResult(0,
                             "{\"streams\":[{\"codec_name\":\"h264\"}],\"format\":{\"format_name\":\"mov,mp4\",\"duration\":\"4000\"}}");

@@ -1,5 +1,6 @@
 package com.bili.translator.controller;
 
+import com.bili.translator.config.JwtAuthInterceptor.AllowWithoutJwt;
 import com.bili.translator.model.DownloadTicketRequest;
 import com.bili.translator.model.TaskArtifact;
 import com.bili.translator.pipeline.PipelineProcessor;
@@ -40,11 +41,16 @@ public class DownloadController {
         if (!ArtifactResponse.isAvailable(path)) return ResponseEntity.notFound().build();
 
         String ticket = tickets.issue(request.taskId(), kind, path);
+        if (ticket == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("error", "服务器繁忙，请稍后获取下载票据"));
+        }
         return ResponseEntity.ok().header(HttpHeaders.CACHE_CONTROL, "no-store")
                 .body(Map.of("ticket", ticket, "expires_in", tickets.ttlSeconds()));
     }
 
     @GetMapping("/download/{ticket}")
+    @AllowWithoutJwt
     public ResponseEntity<Resource> download(@PathVariable String ticket) {
         var target = tickets.consume(ticket);
         if (target == null) return ResponseEntity.status(HttpStatus.GONE).build();

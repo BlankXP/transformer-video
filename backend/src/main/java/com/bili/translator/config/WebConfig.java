@@ -15,6 +15,8 @@ import org.springframework.web.filter.CorsFilter;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import org.springframework.web.servlet.config.annotation.AsyncSupportConfigurer;
+import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
+import org.springframework.web.servlet.config.annotation.ViewControllerRegistry;
 import org.springframework.web.servlet.resource.PathResourceResolver;
 
 import java.io.IOException;
@@ -25,12 +27,21 @@ import java.util.concurrent.TimeUnit;
 @Configuration
 public class WebConfig implements WebMvcConfigurer {
 
+    private static final String FRONTEND = "app-frontend/";
     private final AppProperties appProperties;
     private final AsyncTaskExecutor mediaResponses;
+    private final JwtAuthInterceptor jwtAuth;
 
-    public WebConfig(AppProperties appProperties, @Qualifier("mediaResponseExecutor") AsyncTaskExecutor mediaResponses) {
+    public WebConfig(AppProperties appProperties, @Qualifier("mediaResponseExecutor") AsyncTaskExecutor mediaResponses,
+                     JwtAuthInterceptor jwtAuth) {
         this.appProperties = appProperties;
         this.mediaResponses = mediaResponses;
+        this.jwtAuth = jwtAuth;
+    }
+
+    @Override
+    public void addInterceptors(InterceptorRegistry registry) {
+        registry.addInterceptor(jwtAuth);
     }
 
     @Override
@@ -72,37 +83,39 @@ public class WebConfig implements WebMvcConfigurer {
                 .toList();
     }
 
+    @Override
+    public void addViewControllers(ViewControllerRegistry registry) {
+        registry.addViewController("/").setViewName("forward:/index.html");
+    }
+
     /**
-     * 前端已合并进后端：构建产物打在 jar 的 {@code static/} 下，由 Spring Boot 直接托管，
-     * 不再需要独立的 nginx 容器。
-     *
-     * <p>本地只跑 {@code mvn spring-boot:run} 且未构建前端时，static 目录不存在，
-     * 这里只会返回 404，不影响应用启动；开发期仍可用 vite dev 走 proxy。
+     * 由一体化构建提供前端资源，开发期也可通过 Vite 代理访问后端。
      */
     @Override
     public void addResourceHandlers(ResourceHandlerRegistry registry) {
         // vite 产物文件名带 contenthash，可以放心长缓存
         registry.addResourceHandler("/assets/**")
-                .addResourceLocations("classpath:/static/assets/")
+                .addResourceLocations("classpath:/" + FRONTEND + "assets/")
                 .setCacheControl(CacheControl.maxAge(365, TimeUnit.DAYS).cachePublic());
 
         // 其余路径：命中文件就返回，否则回退 index.html，把路由交给前端
         registry.addResourceHandler("/**")
-                .addResourceLocations("classpath:/static/")
+                .addResourceLocations("classpath:/" + FRONTEND)
                 .setCacheControl(CacheControl.noCache())
                 .resourceChain(true)
                 .addResolver(new PathResourceResolver() {
                     @Override
                     protected Resource getResource(String resourcePath, Resource location) throws IOException {
                         // /api、/ws 不参与 SPA 回退，否则拼错的接口路径会返回一段 HTML 而不是 404 JSON
-                        if (resourcePath.startsWith("api/") || resourcePath.startsWith("ws/")) {
+                        if (resourcePath.equals("api") || resourcePath.equals("ws")
+                                || resourcePath.startsWith("api/") || resourcePath.startsWith("ws/")) {
                             return null;
                         }
-                        Resource requested = location.createRelative(resourcePath);
-                        if (requested.exists() && requested.isReadable()) {
+                        Resource requested = super.getResource(resourcePath, location);
+                        if (requested != null && !resourcePath.isEmpty()) {
                             return requested;
                         }
-                        Resource index = new ClassPathResource("static/index.html");
+                        Resource index = new ClassPathResource(FRONTEND + "index.html");
                         return index.exists() ? index : null;
                     }
                 });

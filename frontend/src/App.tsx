@@ -35,7 +35,7 @@ function App() {
   const reportError = useCallback((error: unknown) => {
     setToast({ text: error instanceof Error ? error.message : "操作失败", type: "error" });
   }, []);
-  const { taskId, run, status, loading, saving, startTask, refreshStatus, selectTask, clearTask, saveSubtitles } = useTask(reportError);
+  const { taskId, run, status, loading, saving, detailError, startTask, refreshStatus, selectTask, clearTask, saveSubtitles } = useTask(reportError);
   const live = useWebSocket(authenticated ? taskId : null, run, reportError);
   const liveStage = live?.stage;
   const processingIssues = status?.issues ?? [];
@@ -44,7 +44,7 @@ function App() {
 
   useEffect(() => {
     if (isTerminalStage(liveStage) && taskId && liveStage !== status?.stage) {
-      void refreshStatus(taskId);
+      void refreshStatus(taskId, true);
     }
   }, [liveStage, status?.stage, taskId, refreshStatus]);
 
@@ -154,6 +154,8 @@ function App() {
             stage={authenticated ? shownProgress?.stage ?? null : null}
             progress={shownProgress?.progress ?? 0}
             message={shownProgress?.message ?? ""}
+            translateSubtitles={status?.translate_subtitles}
+            completedSteps={status?.stage === shownProgress?.stage ? status?.completed_steps : undefined}
           />
           <VideoPlayer key={authenticated ? taskId : null} taskId={authenticated && status?.has_video ? status.task_id : null} onError={reportError} />
         </div>
@@ -172,7 +174,15 @@ function App() {
             </ul>
           </details>
         )}
-        {authenticated && status && isTerminalStage(status.stage) && (
+        {authenticated && taskId && detailError && (
+          <div className="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">
+            <p role="alert">{detailError}</p>
+            <button type="button" className="mt-1 font-medium underline" onClick={() => void refreshStatus(taskId, true)}>
+              重新加载任务详情
+            </button>
+          </div>
+        )}
+        {authenticated && status && status.subtitles.length > 0 && isTerminalStage(status.stage) && (
           <SubtitleEditor
             key={status.task_id + ":" + run + ":" + status.subtitle_revision}
             subtitles={status.subtitles}
@@ -180,7 +190,7 @@ function App() {
             disabled={loading || saving}
           />
         )}
-        {authenticated && <DownloadPanel taskId={taskId} task={status} />}
+        {authenticated && <DownloadPanel key={taskId} taskId={taskId} task={status} />}
         {authenticated && <TaskHistoryPanel
           selectedTaskId={taskId}
           onTaskSelect={selectTask}

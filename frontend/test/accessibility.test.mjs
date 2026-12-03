@@ -45,3 +45,29 @@ test("the viewport allows browser zoom", async () => {
   assert.ok(viewport);
   assert.doesNotMatch(viewport, /user-scalable\s*=\s*no|maximum-scale|minimum-scale/i);
 });
+
+test("the task view only marks recorded stages complete and limits mounted subtitle inputs", async () => {
+  const vite = await createServer({
+    optimizeDeps: { noDiscovery: true, include: [] },
+    server: { middlewareMode: true, ws: false, watch: null },
+  });
+  try {
+    const { default: ProgressPanel } = await vite.ssrLoadModule("/src/components/ProgressPanel.tsx");
+    const progress = renderToStaticMarkup(createElement(ProgressPanel, {
+      stage: "completed", progress: 1, message: "fixture", translateSubtitles: false, completedSteps: ["downloading"],
+    }));
+    assert.equal((progress.match(/✓/g) ?? []).length, 1);
+    assert.doesNotMatch(progress, /语音识别|烧录字幕/);
+
+    const { default: SubtitleEditor } = await vite.ssrLoadModule("/src/components/SubtitleEditor.tsx");
+    const subtitles = Array.from({ length: 300 }, (_, offset) => ({
+      index: offset + 1, start_time: "00:00:00,000", end_time: "00:00:01,000", source_text: "fixture",
+      translated_text: "translation",
+    }));
+    const editor = renderToStaticMarkup(createElement(SubtitleEditor, { subtitles, onSave() {}, disabled: false }));
+    assert.equal((editor.match(/<textarea\b/g) ?? []).length, 100);
+    assert.match(editor, /第 1 \/ 3 页/);
+  } finally {
+    await vite.close();
+  }
+});

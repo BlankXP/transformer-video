@@ -18,6 +18,23 @@ export function isTerminalStage(stage: TaskStage | null | undefined) {
   return stage === "completed" || stage === "no_speech" || isRetryableStage(stage);
 }
 
+export const PIPELINE_STAGES = [
+  "downloading", "extracting_audio", "recognizing", "translating", "generating_subtitle", "burning_subtitle",
+] as const satisfies readonly TaskStage[];
+
+export const STAGE_LABELS: Record<TaskStage, string> = {
+  downloading: "下载视频",
+  extracting_audio: "提取音频",
+  recognizing: "语音识别",
+  translating: "翻译字幕",
+  generating_subtitle: "生成字幕",
+  burning_subtitle: "烧录字幕",
+  completed: "已完成",
+  partial: "部分完成",
+  no_speech: "无可用语音",
+  failed: "失败",
+};
+
 export interface TaskProgress {
   task_id: string;
   stage: TaskStage;
@@ -48,6 +65,7 @@ export interface TaskDetail extends Omit<TaskSummary, "subtitle_count"> {
   subtitles: SubtitleEntry[];
   subtitle_revision: number;
   issues: TaskIssue[];
+  completed_steps: TaskStage[];
 }
 
 export interface TaskIssue {

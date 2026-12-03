@@ -47,6 +47,7 @@ public class TaskStore {
     private static final Logger log = LoggerFactory.getLogger(TaskStore.class);
     private static final String META_FILE = "task_meta.json";
     private static final String META_BACKUP = "task_meta.json.bak";
+    private static final int SCHEMA_VERSION = 1;
     private static final Comparator<HistoryKey> NEWEST_FIRST = Comparator.comparingLong(HistoryKey::createdAt)
             .reversed().thenComparing(HistoryKey::taskId);
 
@@ -74,6 +75,14 @@ public class TaskStore {
     }
 
     private void loadDirectory(Path dir) {
+        try {
+            restoreDirectory(dir);
+        } catch (RuntimeException e) {
+            log.warn("无法恢复任务目录: {}", dir.getFileName(), e);
+        }
+    }
+
+    private void restoreDirectory(Path dir) {
         Path primary = dir.resolve(META_FILE);
         TaskStatus status = read(primary);
         boolean recovered = status == null;
@@ -104,7 +113,7 @@ public class TaskStore {
         }
         boolean repaired = !missingMedia && restoreLegacyPartialResult(status);
         insert(status);
-        if (interrupted || missingMedia || recovered || repaired) {
+        if (interrupted || missingMedia || recovered || repaired || status.getSchemaVersion() < SCHEMA_VERSION) {
             try {
                 persist(Snapshot.capture(status), !recovered);
             } catch (TaskStorageException e) {
@@ -118,9 +127,11 @@ public class TaskStore {
         if (status.getStage() != COMPLETED || result == null
                 || result.getSubtitles() == null || result.getSubtitles().isEmpty()) return false;
         List<TaskIssue> issues = new ArrayList<>();
-        for (SubtitleEntry entry : result.getSubtitles()) {
-            if (entry != null && hasValue(entry.getSourceText()) && !hasValue(entry.getTranslatedText())) {
-                issues.add(TaskIssue.atStage(TRANSLATING, "translation_incomplete", "第 " + entry.getIndex() + " 条暂无译文"));
+        if (status.getSchemaVersion() == 0) {
+            for (SubtitleEntry entry : result.getSubtitles()) {
+                if (hasValue(entry.getSourceText()) && !hasValue(entry.getTranslatedText())) {
+                    issues.add(TaskIssue.atStage(TRANSLATING, "translation_incomplete", "第 " + entry.getIndex() + " 条暂无译文"));
+                }
             }
         }
         var steps = TaskCheckpoints.recorded(result);
@@ -145,11 +156,30 @@ public class TaskStore {
             TaskStatus task = mapper.readValue(metadata.toFile(), TaskStatus.class);
             if (task == null || !metadata.getParent().getFileName().toString().equals(task.getTaskId())
                     || task.getStage() == null) throw new IOException("任务快照缺少有效的任务 ID 或阶段");
+            if (task.getSchemaVersion() < 0 || task.getSchemaVersion() > SCHEMA_VERSION) {
+                throw new IOException("不支持的任务快照版本");
+            }
+            TaskResult result = task.getResult();
+            if (result != null && (result.getIssues().stream().anyMatch(issue -> issue == null || issue.stage() == null
+                    || issue.code() == null || issue.message() == null)
+                    || result.getSubtitles() != null && result.getSubtitles().stream().anyMatch(java.util.Objects::isNull))) {
+                throw new IOException("任务快照包含无效的字幕或问题记录");
+            }
+            if (result != null) normalizeArtifactPaths(metadata.getParent(), result);
             return task;
         } catch (IOException e) {
             log.warn("加载任务元数据失败: {}", metadata, e);
             return null;
         }
+    }
+
+    private static void normalizeArtifactPaths(Path dir, TaskResult result) {
+        result.setVideoPath(artifactName(dir, result.getVideoPath()));
+        result.setAudioPath(artifactName(dir, result.getAudioPath()));
+        result.setRecognizedTextPath(artifactName(dir, result.getRecognizedTextPath()));
+        result.setTranscriptPath(artifactName(dir, result.getTranscriptPath()));
+        result.setSrtPath(artifactName(dir, result.getSrtPath()));
+        result.setBurnedVideoPath(artifactName(dir, result.getBurnedVideoPath()));
     }
 
     private void persist(Snapshot snapshot, boolean keepPrevious) {
@@ -161,7 +191,10 @@ public class TaskStore {
             Path meta = dir.resolve(META_FILE);
             Path previousFile = dir.resolve(META_BACKUP);
             pending = Files.createTempFile(dir, "task_meta-", ".tmp");
-            mapper.writeValue(pending.toFile(), snapshot.workingCopy());
+            TaskStatus state = snapshot.workingCopy();
+            state.setSchemaVersion(SCHEMA_VERSION);
+            if (state.getResult() != null) normalizeArtifactPaths(dir, state.getResult());
+            mapper.writeValue(pending.toFile(), state);
             force(pending);
             TaskStatus previous = keepPrevious ? read(meta) : null;
             TaskStatus replacedBackup = null;
@@ -179,6 +212,7 @@ public class TaskStore {
                 obsolete.removeAll(versionedArtifacts(dir, snapshot.result()));
                 obsolete.forEach(TaskFiles::deleteTemporary);
             }
+            files.invalidateDiskUsage();
         } catch (IOException | RuntimeException e) {
             throw new TaskStorageException(e);
         } finally {
@@ -206,8 +240,7 @@ public class TaskStore {
         return paths;
     }
 
-    synchronized TaskStatus create(ProcessRequest request) {
-        String id = UUID.randomUUID().toString();
+    TaskStatus create(String id, ProcessRequest request) {
         var task = new TaskStatus();
         task.setTaskId(id);
         task.setRequest(new ProcessRequest(request));
@@ -224,7 +257,7 @@ public class TaskStore {
         return task;
     }
 
-    private void insert(TaskStatus task) {
+    private synchronized void insert(TaskStatus task) {
         snapshots.put(task.getTaskId(), Snapshot.capture(task));
         history.add(new HistoryKey(task.getCreatedAt(), task.getTaskId()));
         TaskKey key = TaskKey.of(task.getRequest());
@@ -298,7 +331,7 @@ public class TaskStore {
                 summary.createdAt(), summary.url(), summary.targetLanguage(), summary.translateSubtitles(),
                 summary.hasVideo(), summary.hasBurnedVideo(), summary.hasSrt(), summary.hasRecognizedText(),
                 summary.duration(), subtitles, result == null ? 0 : result.getSubtitleRevision(),
-                result == null ? List.of() : result.getIssues());
+                result == null ? List.of() : result.getIssues(), List.copyOf(TaskCheckpoints.recorded(result)));
     }
 
     Path artifact(String id, TaskArtifact kind) {

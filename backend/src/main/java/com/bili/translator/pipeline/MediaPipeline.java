@@ -139,7 +139,7 @@ public class MediaPipeline {
         if (!downloaded.equals(video)) Files.move(downloaded, video, StandardCopyOption.REPLACE_EXISTING);
         if (!isNonempty(video)) throw new IOException("下载结果缺失或为空");
         progress(task, DOWNLOADING, end, "视频下载完成");
-        work.result().setVideoPath(video.toString());
+        work.result().setVideoPath(video.getFileName().toString());
         checkpoint(task, DOWNLOADING);
     }
 
@@ -154,7 +154,7 @@ public class MediaPipeline {
         audio.extract(work.video(), work.audio());
         if (!isNonempty(work.audio())) throw new IOException("提取的音频缺失或为空");
         progress(task, EXTRACTING_AUDIO, 0.30f, "音频提取完成");
-        work.result().setAudioPath(work.audio().toString());
+        work.result().setAudioPath(work.audio().getFileName().toString());
         try {
             work.result().setDuration(audio.getDuration(work.audio()));
         } catch (FileManager.DiskBudgetExceeded | InterruptedException e) {
@@ -197,8 +197,8 @@ public class MediaPipeline {
                 result.setSubtitles(List.of());
             }
             files.checkDiskBudget(task.getTaskId());
-            if (text != null || issues.isEmpty()) result.setRecognizedTextPath(text == null ? null : text.toString());
-            result.setTranscriptPath(transcript == null ? null : transcript.toString());
+            if (text != null || issues.isEmpty()) result.setRecognizedTextPath(text == null ? null : text.getFileName().toString());
+            result.setTranscriptPath(transcript == null ? null : transcript.getFileName().toString());
             if (issues.isEmpty()) checkpoint(task, RECOGNIZING);
             else store.save(task);
             return report;
@@ -245,7 +245,7 @@ public class MediaPipeline {
             if (!isNonempty(srt)) throw new IOException("字幕文件缺失或为空");
             files.checkDiskBudget(task.getTaskId());
             result.setSubtitleRevision(revision);
-            result.setSrtPath(srt.toString());
+            result.setSrtPath(srt.getFileName().toString());
             if (complete) checkpoint(task, TRANSLATING, GENERATING_SUBTITLE);
             else store.save(task);
         } catch (IOException | RuntimeException e) {
@@ -277,7 +277,7 @@ public class MediaPipeline {
         } finally {
             deleteTemporary(pending);
         }
-        result.setBurnedVideoPath(burned.toString());
+        result.setBurnedVideoPath(burned.getFileName().toString());
         result.setIssues(List.of());
         try {
             checkpoint(task, BURNING_SUBTITLE);

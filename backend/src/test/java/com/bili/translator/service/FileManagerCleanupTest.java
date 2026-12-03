@@ -33,14 +33,14 @@ class FileManagerCleanupTest {
         for (Path dir : Set.of(unrelated, uuidButUnowned, owned)) {
             Files.setLastModifiedTime(dir, FileTime.from(Instant.now().minus(Duration.ofDays(2))));
         }
-        files.cleanupOrphanDirs(Set.of(), 24);
+        cleanup(files);
         assertThat(userFile).exists();
         assertThat(uuidButUnowned).exists();
         assertThat(files.deletionPending(owned)).isTrue();
         assertThat(unknownDirectory).exists();
 
         Files.delete(unknownDirectory);
-        files.cleanupOrphanDirs(Set.of(), 24);
+        cleanup(files);
         assertThat(owned).doesNotExist();
         assertThat(userFile).exists();
     }
@@ -55,7 +55,12 @@ class FileManagerCleanupTest {
         Path dir = files.getTaskDir(task);
         Files.writeString(dir.resolve("video.mp4"), "stub");
         files.markForDeletion(task);
-        files.cleanupOrphanDirs(Set.of(), 24);
+        cleanup(files);
         assertThat(dir).doesNotExist();
+    }
+
+    private static void cleanup(FileManager files) {
+        long cutoff = Instant.now().minus(Duration.ofHours(24)).toEpochMilli();
+        for (Path dir : files.findOrphanDirs(Set.of())) files.cleanupOrphanDir(dir, cutoff);
     }
 }
