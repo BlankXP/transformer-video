@@ -38,6 +38,7 @@ RUN sed -E -i \
     /etc/apt/sources.list.d/ubuntu.sources \
     && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=15 update --error-on=any \
     && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
+    libc-bin libc6 locales \
     ffmpeg=7:6.1.1-3ubuntu5 fonts-noto-cjk python3 curl libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 ADD --checksum=sha256:e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256 \
