@@ -149,7 +149,7 @@ GitHub Actions 分别运行后端测试、前端锁文件安装、前端 lint �
 | 构建参数 | 默认值 |
 |-----------|--------|
 | `NPM_REGISTRY` | `https://registry.npmjs.org/` |
-| `MAVEN_MIRROR_URL` | `https://repo.maven.apache.org/maven2` |
+| `MAVEN_MIRROR_URL` | GitHub Actions 使用 `https://maven-central.storage-download.googleapis.com/maven2`，Docker 和 Compose 本地构建使用 `https://repo.maven.apache.org/maven2` |
 | `UBUNTU_APT_MIRROR` | `https://azure.archive.ubuntu.com/ubuntu`（Ubuntu amd64 软件包源） |
 
 直接构建时用 `--build-arg` 覆盖，Compose 从构建环境读取同名变量，GitHub Actions 从仓库变量读取。npm 安装继续使用锁文件校验依赖完整性。

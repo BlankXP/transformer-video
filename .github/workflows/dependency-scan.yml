@@ -8,6 +8,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  MAVEN_MIRROR_URL: ${{ vars.MAVEN_MIRROR_URL || 'https://maven-central.storage-download.googleapis.com/maven2' }}
 jobs:
   frontend:
     runs-on: ubuntu-latest
@@ -39,7 +41,6 @@ jobs:
             target: frontend-build
     env:
       NPM_REGISTRY: ${{ vars.NPM_REGISTRY || 'https://registry.npmjs.org/' }}
-      MAVEN_MIRROR_URL: ${{ vars.MAVEN_MIRROR_URL || 'https://repo.maven.apache.org/maven2' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -52,7 +53,6 @@ jobs:
     timeout-minutes: 30
     env:
       NPM_REGISTRY: ${{ vars.NPM_REGISTRY || 'https://registry.npmjs.org/' }}
-      MAVEN_MIRROR_URL: ${{ vars.MAVEN_MIRROR_URL || 'https://repo.maven.apache.org/maven2' }}
       UBUNTU_APT_MIRROR: ${{ vars.UBUNTU_APT_MIRROR || 'https://azure.archive.ubuntu.com/ubuntu' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
